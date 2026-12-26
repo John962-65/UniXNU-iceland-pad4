@@ -10,22 +10,43 @@ space with an xnu kernel built from Apple's open source release plus the changes
 
 ## Status (25 December 2026)
 
-Current installed release on tablet storage: **`install-7.28-sipoff`** (**macOS 27.3.1 / `26C91`**, kernel
-`wave728-26C91` `f41017d7` — Wave 7.28 on top of `install-7.27r2-sipoff` `689ad12b`), paired with `ss-w727` (`iceos_slot=2`
-zero-GPT-touch A/B slot-B storage support), `ath12k-w727.o` (`878bce6d`, AWDL/AirDrop engine + Peach WCN7880/QCC2072
-RX-descriptor adaptation + `mon_vdev`/`hw_scan` hardening), `qcomiris-w728.o` (`46962ccd`, `QcomIris` PR #3 NOSHOW
-frame recycling + PR #5 encoder `420f` full-range color), GPU/user-space add-on `INSTALLCAND-728` (`925daa67…` /
-trustcache `54d2e57b…`, adding `UniXNU/AppleAuthStore` PRs `#6`–`#10` `6721554e` built on macOS CI alongside
-`26C91`-targeted `bluetoothd` + `QcaBTType0.dylib` and `26C91` Apple trustcache modules), ADT variant
-`configs/install-7.27-sipoff-adt-variant.toml` (`26C91` OS volume UUID `F0E48403-5DA1-4FCB-9A47-9ECA8B7D9D5A`), and boot
-line `configs/install-7.28-sipoff-kernel-args.toml` (`887 B`, 63 words — 65 B spare headroom). RAM-boot verified
-37/37 rules PASS + full 420 s USB console (`0` panics, `0` PAC faults, `0` data aborts, `0` firmware RDDMs) in `w728a`,
-and flashed to `macos-boot` on 26 Dec 2026 (`s4-slot-i800`, `outside v2 = 68fa088a`, `ro-baseline` PASS, keeping
-`install-7.27r2-sipoff` in `i799` and `install-7.27-sipoff` in `i798` intact for instant rollback). Earlier
-`install-7.27r2-sipoff` remains in git history at `c5cacc2`, `install-7.27-sipoff` at `a14ab9cf`, `install-7.26-sipoff`
-at `3eb90822`, `install-7.25-sipoff` at
+Current installed release on tablet storage: **`install-7.29-sipoff`** (**macOS 27.3.1 / `26C91`**, kernel
+`wave729-26C91` `ad964258` — Wave 7.29 on top of `install-7.28-sipoff` `f41017d7`, `105` prelinked kexts), paired with
+`ss-w727` (`iceos_slot=2` zero-GPT-touch A/B slot-B storage support), `ath12k-w727.o` (`878bce6d`, AWDL/AirDrop engine +
+Peach WCN7880/QCC2072 RX-descriptor adaptation + `mon_vdev`/`hw_scan` hardening), `qcomiris-w729.o` (`54d2f904`,
+`QcomIris` PR #4 linear-output stride fix + PR #6 VtHost pause/resume session persistence), GPU/user-space add-on
+`INSTALLCAND-728` (`925daa67…` / trustcache `54d2e57b…`, `UniXNU/AppleAuthStore` PRs `#6`–`#10` `6721554e` +
+`26C91`-targeted `bluetoothd` + `QcaBTType0.dylib`), ADT variant `configs/install-7.27-sipoff-adt-variant.toml` (`26C91`
+OS volume UUID `F0E48403-5DA1-4FCB-9A47-9ECA8B7D9D5A`), and boot line `configs/install-7.29-sipoff-kernel-args.toml`
+(`901 B`, 64 words — 105 B spare headroom). RAM-boot verified 39/39 rules PASS (`0` panics, `0` SMMU/PAC faults, `0`
+audio cap breaches, all 6 TFA9866 amps verified, 100% DPU zero-copy) in `w729a`, and flashed to `macos-boot` on
+26 Dec 2026 (`s4-slot-i801`, `6882d214…`, `outside v2 = 68fa088a`, `ro-baseline` PASS, keeping `install-7.28-sipoff` in
+`i800` and `install-7.27r2-sipoff` in `i799` intact for instant rollback). Earlier `install-7.28-sipoff` remains in git
+history at `6f37371`, `install-7.27r2-sipoff` at `c5cacc2`, `install-7.27-sipoff` at `a14ab9cf`, `install-7.26-sipoff` at
+`3eb90822`, `install-7.25-sipoff` at
 `334d32b4`, `install-7.24-sipoff` at `ccf43d8f`, `install-7.23-sipoff` at `fb159f43`, `kernel-c6-721` at `b30c7987`,
 `install-7.20-sipoff` at `e7170a70`, `install-7.16r5e` at `a059578f`.
+
+Highlights since `install-7.28-sipoff` (`f41017d7`..`ad964258`, Wave 7.29 — 6-Speaker Bass/Bias Audio, USB-PD 27W + Bypass Charging, Peripheral Kexts, Button/Backlight/BT/Video Polish):
+
+- **6-Speaker TFA9866 Woofer/Tweeter Bias + 5-Stage Bass-Forward DSP (`hakios_iceland_adsp.c`)**: programs hardware
+  per-amp attenuation (`iceamp_bias=1` default: 4× woofers `0x34`/`0x36` at `0.0 dB`, 2× tweeters `0x37` at `-7.0 dB`)
+  and adds a 5-stage fixed-point bass-forward speaker DSP mode (`icesnd_tone=2`, live-switchable via
+  `kern.icesnd_tone=0|1|2`, strictly clamped to `snd_cap`).
+- **USB-PD 9V/27W + 5A OEM FCC & Bypass Charging (`hakios_iceland_battery.c`, `hakios_iceland_charger_plan.h`)**:
+  enables OEM 5A FCC (`0x300 / 0x42 = 5000000 uA`) and 9V/3A USB-PD negotiation (`icechg_pd27w=1` default) plus a live
+  `kern.unixnu_charge_limit` sysctl (`0` = off, `50..95`% with 5% hysteresis) for desk/bypass charging.
+- **Expanded Prelink to `105` Kexts (`0` unresolved)**: adds `AppleUSBAudio`, USB-C CDC NCM/ECM + ASIX/Realtek Ethernet
+  (`cdc`, `AppleUSBHostMergeProperties`, `cdc.ncm`, `cdc.ecm`, `ethernet.asix`, `realtek8153patcher`), and
+  `IOGameControllerFamily` + `AppleGameControllerPersonality`.
+- **Rotation-Aware Volume Keys, Power Long-Press Shutdown, Backlight Floor & Fast Shutdown**:
+  `hakios_iceland_buttons.c` rotates Vol+/Vol- to match display orientation (`icebtn_rotvol=1`) and adds screen-on Power
+  long-press (`>= 3 s`) clean shutdown (`icebtn_pwroff=1`); `HakiosIcelandBacklightUI.cpp` clamps slider-bottom brightness
+  to a visible floor (`icebl_floor=80`); `IOPMrootDomain.cpp` bounds shutdown `waitQuiet()` from `30 s` to `3 s`.
+- **Bluetooth & Video Hardening (`hakios_iceland_bt.c`, `qcomiris-w729.o`)**: WCN7860 post-sleep firmware crash-dump
+  (`0x04 0xff .. 0x01 0x09/0x08`) auto-recovery + static BSS `chunk[256]` buffer; `qcomiris-w729.o` (`54d2f904`) adds
+  `QcomIris` PR `#4` (omit `HFI_PROP_UBWC_STRIDE_SCANLINE` on linear output) and PR `#6` (VtHost device session
+  persistence across short pauses + `dfin` close reply).
 
 Highlights since `install-7.27r2-sipoff` (`689ad12b`..`f41017d7`, Wave 7.28 — Continuity BLE RPA, Extended DPCD 4K60, CS Bitmap Hardening, QcomIris & AuthStore):
 

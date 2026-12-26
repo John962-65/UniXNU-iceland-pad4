@@ -1,5 +1,26 @@
 # Changelog
 
+## install-7.29-sipoff (26 December 2026) — commit `ad964258`
+
+- **6-Speaker TFA9866 Bias & Bass-Forward DSP (`hakios_iceland_adsp.c`)**: per-amp hardware attenuation
+  (`iceamp_bias=1`: 4× woofers `0.0 dB`, 2× tweeters `-7.0 dB`) and live-switchable `icesnd_tone=2` 5-stage bass DSP
+  (`kern.icesnd_tone=0|1|2`, cap-guarded).
+- **USB-PD 9V/27W + 5A FCC & Bypass Charge Limit (`hakios_iceland_battery.c`, `hakios_iceland_charger_plan.h`)**:
+  OEM 5A FCC (`0x42`) + 9V/27W PD negotiation (`icechg_pd27w=1`) and `kern.unixnu_charge_limit` (`0` or `50..95`% with 5%
+  hysteresis).
+- **Prelink Expansion (`105` kexts, `0` unresolved)**: added `AppleUSBAudio`, USB-C CDC NCM/ECM, ASIX/Realtek USB
+  Ethernet, and `IOGameControllerFamily` + `AppleGameControllerPersonality`.
+- **UI, Buttons & Shutdown Polish**: rotation-aware volume keys (`icebtn_rotvol=1`) and screen-on 3 s Power clean
+  shutdown (`icebtn_pwroff=1`) in `hakios_iceland_buttons.c`; visible slider-bottom backlight floor (`icebl_floor=80`)
+  in `HakiosIcelandBacklightUI.cpp`; bounded `IOPMrootDomain` shutdown `waitQuiet(3 s)`.
+- **BT & Video Reliability**: WCN7860 post-sleep crash-dump auto-recovery + static BSS `chunk[256]` in
+  `hakios_iceland_bt.c`; rebuilt `qcomiris-w729.o` (`54d2f904`) with `QcomIris` PR `#4` and PR `#6` (12/12 ASan+UBSan
+  host suites PASS).
+- **Verification & Storage Flash**: RAM-boot `w729a` passed 39/39 automated rules (`0` panics, `0` SMMU/PAC faults, `0`
+  audio cap breaches, all 6 TFA9866 amps verified, 100% DPU zero-copy); flashed to `macos-boot` (`s4-slot-i801`,
+  `6882d214…`, `outside v2 = 68fa088a`, `ro-baseline` PASS; exact kernel source reconstruction verified across 6333
+  files).
+
 ## install-7.28-sipoff (26 December 2026) — commit `f41017d7`
 
 - **Continuity BLE RPA Synthesis & 16-Slot Ext-Adv (`QcaBluetooth #8`)**: ported freestanding `hakios_iceland_bt_rpa.h`
