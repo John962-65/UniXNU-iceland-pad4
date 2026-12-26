@@ -1,5 +1,16 @@
 # Changelog
 
+## install-7.29r2-sipoff (27 December 2026) — commit `ad964258` + `INSTALLCAND-729`
+
+- **Embedded Wave 7.29 Userland Tweaks in `gpu.addon` (`INSTALLCAND-729`, `6ea43082…`, `84` members)**: added
+  `daemons/org.iceland.w729tweaks.plist` (runs automatically on boot via `gpu-addon-daemons=1`, alongside existing
+  `daemons/org.unixnu.securetoken-disable.plist`; escape hatch `icew729tweaks=0`) to apply the AirPlay 4:2:0 mirroring
+  fix (`senderSupports4k60444 = false` system-wide and per-user), install `/usr/local/bin/iceland-charge-limit`, and arm
+  a 45 s `UserAccountUpdater` login-hang guard with zero manual macOS setup.
+- **Verification & Storage Flash**: RAM-boot `w729b` passed 43/43 automated rules (`AIRPLAY_SYS_444=0`,
+  `AIRPLAY_USER_444=0`, `CHARGE_HELPER_OK=1`, `W729TWEAKS_PLIST_OK=1`, `0` panics/SMMU/PAC faults); flashed to
+  `macos-boot` (`s4-slot-i802`, `961764e3…`, `outside v2 = 68fa088a`, `ro-baseline` PASS).
+
 ## install-7.29-sipoff (26 December 2026) — commit `ad964258`
 
 - **6-Speaker TFA9866 Bias & Bass-Forward DSP (`hakios_iceland_adsp.c`)**: per-amp hardware attenuation
