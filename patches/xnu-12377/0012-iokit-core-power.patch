@@ -810,7 +810,7 @@ index 779de89b45c93d7a3bed2b82ea978b0ad856a1b6..cc2c1afef34f7d6a0884907b0a20e282
  		    && pmap_has_managed_page((ppnum_t) atop_64(physAddr), (ppnum_t) atop_64(physAddr + segLen - 1))) {
  			OSReportWithBacktrace("IOMemoryDescriptor physical with managed page 0x%qx:0x%qx",
 diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
-index b15ae4b8102a05d91df22616b2e9779c2a88b4ca..f65ef9b08f7d5a57f3ed53afa089a8daf6602603 100644
+index b15ae4b8102a05d91df22616b2e9779c2a88b4ca..1bf7c6c85e036a560490027ec4e302e387cd6ed3 100644
 --- a/iokit/Kernel/IOPMrootDomain.cpp
 +++ b/iokit/Kernel/IOPMrootDomain.cpp
 @@ -574,6 +574,30 @@ static uint32_t         gNoIdleFlag = 0;
@@ -844,7 +844,17 @@ index b15ae4b8102a05d91df22616b2e9779c2a88b4ca..f65ef9b08f7d5a57f3ed53afa089a8da
  static uint32_t         gSwdPanic = 1;
  static uint32_t         gSwdSleepTimeout = 0;
  static uint32_t         gSwdWakeTimeout = 0;
-@@ -1695,7 +1719,7 @@ static OSSharedPtr<const OSSymbol> gIOPMSettingLowLatencyAudioModeKey;
+@@ -1067,7 +1091,8 @@ IOSystemShutdownNotification(int howto, int stage)
+ #if defined(XNU_TARGET_OS_OSX)
+ 		uint64_t nano, millis;
+ 		startTime = mach_absolute_time();
+-		IOService::getPlatform()->waitQuiet(30 * NSEC_PER_SEC);
++		/* Wave 7.29 (UniXNU-iceland iceland-shutdown-watchdog.patch): bound unmount waitQuiet to 3 s */
++		IOService::getPlatform()->waitQuiet(3 * NSEC_PER_SEC);
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - startTime, &nano);
+ 		millis = nano / NSEC_PER_MSEC;
+ 		if (gHaltTimeMaxLog && (millis >= gHaltTimeMaxLog)) {
+@@ -1695,7 +1720,7 @@ static OSSharedPtr<const OSSymbol> gIOPMSettingLowLatencyAudioModeKey;
  //
  //******************************************************************************
  
@@ -853,7 +863,7 @@ index b15ae4b8102a05d91df22616b2e9779c2a88b4ca..f65ef9b08f7d5a57f3ed53afa089a8da
  #define kRootDomainNoPublishSettingsCount  4
  
  bool
-@@ -1753,6 +1777,7 @@ IOPMrootDomain::start( IOService * nub )
+@@ -1753,6 +1778,7 @@ IOPMrootDomain::start( IOService * nub )
  		OSSymbol::withCString(kIOPMSettingProModeDefer),
  		gIOPMSettingSilentRunningKey,
  		gIOPMSettingLowLatencyAudioModeKey,
@@ -861,7 +871,7 @@ index b15ae4b8102a05d91df22616b2e9779c2a88b4ca..f65ef9b08f7d5a57f3ed53afa089a8da
  	};
  
  	OSSharedPtr<const OSSymbol> noPublishSettingsArr[kRootDomainNoPublishSettingsCount] =
-@@ -1933,6 +1958,7 @@ IOPMrootDomain::start( IOService * nub )
+@@ -1933,6 +1959,7 @@ IOPMrootDomain::start( IOService * nub )
  		this, OSMemberFunctionCast(IOEventSource::Action, this,
  		&IOPMrootDomain::dispatchPowerEvent));
  	gIOPMWorkLoop->addEventSource(pmPowerStateQueue);
@@ -869,7 +879,7 @@ index b15ae4b8102a05d91df22616b2e9779c2a88b4ca..f65ef9b08f7d5a57f3ed53afa089a8da
  
  	_aotTimerES = IOTimerEventSource::timerEventSource(this,
  	    OSMemberFunctionCast(IOTimerEventSource::Action,
-@@ -5181,6 +5207,21 @@ unlock_exit:
+@@ -5181,6 +5208,21 @@ unlock_exit:
  	return kIOReturnSuccess;
  }
  
@@ -891,7 +901,7 @@ index b15ae4b8102a05d91df22616b2e9779c2a88b4ca..f65ef9b08f7d5a57f3ed53afa089a8da
  //******************************************************************************
  // copyPMSetting (public)
  //
-@@ -7825,6 +7866,9 @@ IOPMrootDomain::checkSystemSleepAllowed( IOOptionBits options,
+@@ -7825,6 +7867,9 @@ IOPMrootDomain::checkSystemSleepAllowed( IOOptionBits options,
  	// Conditions that prevent idle and demand system sleep.
  
  	do {
@@ -901,7 +911,7 @@ index b15ae4b8102a05d91df22616b2e9779c2a88b4ca..f65ef9b08f7d5a57f3ed53afa089a8da
  		if (gSleepDisabledFlag) {
  			err = kPMConfigPreventSystemSleep;
  			break;
-@@ -7835,7 +7879,22 @@ IOPMrootDomain::checkSystemSleepAllowed( IOOptionBits options,
+@@ -7835,7 +7880,22 @@ IOPMrootDomain::checkSystemSleepAllowed( IOOptionBits options,
  			break;
  		}
  
@@ -925,7 +935,7 @@ index b15ae4b8102a05d91df22616b2e9779c2a88b4ca..f65ef9b08f7d5a57f3ed53afa089a8da
  			err = kPMSystemRestartBootingInProgress; // 2. restart or shutdown in progress
  			break;
  		}
-@@ -8522,6 +8581,10 @@ IOPMrootDomain::dispatchPowerEvent(
+@@ -8522,6 +8582,10 @@ IOPMrootDomain::dispatchPowerEvent(
  					gSleepDisabledFlag = 0;
  				}
  			}
@@ -936,7 +946,7 @@ index b15ae4b8102a05d91df22616b2e9779c2a88b4ca..f65ef9b08f7d5a57f3ed53afa089a8da
  
  			if (lowBatteryCondition || thermalEmergencyState) {
  				if (lowBatteryCondition) {
-@@ -8827,6 +8890,30 @@ IOPMrootDomain::receivePowerNotification( UInt32 msg )
+@@ -8827,6 +8891,30 @@ IOPMrootDomain::receivePowerNotification( UInt32 msg )
  	return kIOReturnSuccess;
  }
  
@@ -967,7 +977,7 @@ index b15ae4b8102a05d91df22616b2e9779c2a88b4ca..f65ef9b08f7d5a57f3ed53afa089a8da
  void
  IOPMrootDomain::handlePowerNotification( UInt32 msg )
  {
-@@ -8899,8 +8986,25 @@ IOPMrootDomain::handlePowerNotification( UInt32 msg )
+@@ -8899,8 +8987,25 @@ IOPMrootDomain::handlePowerNotification( UInt32 msg )
  			privateSleepSystem(kIOPMSleepReasonLowPower);
  		}
  #else  /* HIBERNATION && defined(__arm64__) */
@@ -995,7 +1005,7 @@ index b15ae4b8102a05d91df22616b2e9779c2a88b4ca..f65ef9b08f7d5a57f3ed53afa089a8da
  #endif /* HIBERNATION && defined(__arm64__) */
  	}
  
-@@ -13540,3 +13644,47 @@ IOPMrootDomain::sleepWakeDebugSaveFile(const char *name, char *buf, int len)
+@@ -13540,3 +13645,47 @@ IOPMrootDomain::sleepWakeDebugSaveFile(const char *name, char *buf, int len)
  
  #endif /* defined(__i386__) || defined(__x86_64__) */
  

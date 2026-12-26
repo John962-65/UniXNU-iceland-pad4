@@ -3898,6 +3898,21 @@ c2h_packet(uint8_t *p, uint32_t n)
 		return;
 	}
 	sd.ev++;
+	/* Wave 7.29 (yzddmr6 6ee14162): detect WCN7860 firmware crash dump vendor event (04 ff .. 01 09/08) and trigger clean recovery */
+	if (p[0] == 0x04 && p[1] == 0xff && n >= 5 && p[3] == 0x01 && (p[4] == 0x09 || p[4] == 0x08)) {
+		static uint32_t crash_cnt;
+		if (++crash_cnt <= 8) {
+			say("(d) WCN7860 firmware crash dump event (%02x %02x, len %u, #%u): dropping dump & requesting recovery\n",
+			    p[3], p[4], n, crash_cnt);
+		}
+		if (KB != NULL && KB->pwr_s != 0) {
+			lck_mtx_lock(&sv_lock);
+			KB->down = 1;
+			KB->want_up = 1;
+			lck_mtx_unlock(&sv_lock);
+		}
+		return;
+	}
 	if (ops != NULL && KB->lerdy) {
 		kb_le_event(p + 1, n - 1);              /* KBT G2b */
 	}
@@ -5049,8 +5064,9 @@ stage_d(void)
 	nanoseconds_to_absolutetime(60000000000ull, &iv60);
 	kb_nap_line();                                  /* KBT G4: the counter's start (no line) */
 	bti_start();                                    /* BTT1 icebt_irq=1 (off: nothing) */
+	static uint8_t chunk[256]; /* Wave 7.29 (GuangYiDing #155): keep 256 B scratch in BSS off thread stack */
 	while (!stop_req) {
-		uint8_t chunk[256], b;
+		uint8_t b;
 		uint32_t n, room;
 		bool did = false, held = false;             /* held (BTT1): the client's FIFO holds bytes back either way */
 

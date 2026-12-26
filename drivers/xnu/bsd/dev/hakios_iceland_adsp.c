@@ -9449,17 +9449,24 @@ amp_levels(unsigned d, const char *when, bool fix)
 		read_ok &= l[i] >= 0;
 		lim_ok &= l[i] == (int32_t)amp_stock_lim[i][1];
 	}
-	loud = read_ok && (((g >> 5) & 0x1f) < 5 || (uint32_t)((v >> 8) & 0xff) > amp_dcvos);
-	stock = read_ok && lim_ok && (uint32_t)((v >> 8) & 0xff) == amp_dcvos && ((g >> 5) & 0x1f) == 5;
-	say_if(!stock || fix, "amp: levels %s: %s: 0x76 %#x (boost ceiling %#x; wanted %#x, stock 0xf0) 0x5f %#x (attenuation %d; stock "
-	    "5) 0x50 %#x 0x5a %#x 0x5b %#x 0x5c %#x (stock 0xc000 0x2d8e 0x6095 0x330b): %s\n", when, amp_dev[d].name, v,
-	    v < 0 ? 0 : (v >> 8) & 0xff, amp_dcvos, g, g < 0 ? -1 : (g >> 5) & 0x1f, l[0], l[1], l[2], l[3],
-	    !read_ok ? "A READ FAILED" : loud ? "ABOVE STOCK" : !stock ? "NOT AS STOCK" : "AS STOCK");
+	static int amp_bias_on = -1;
+	if (amp_bias_on < 0) {
+		uint32_t w = 1u; /* Wave 7.29 (UniXNU-iceland IcelandTfa98xx.c): 4x woofers 0dB, 2x tweeters -7dB */
+		(void)PE_parse_boot_argn("iceamp_bias", &w, sizeof(w));
+		amp_bias_on = (w != 0u);
+	}
+	const uint32_t want_atten = amp_bias_on ? (a == 0x37u ? 14u : 0u) : 5u;
+	loud = read_ok && (((uint32_t)((g >> 5) & 0x1f) < want_atten) || (uint32_t)((v >> 8) & 0xff) > amp_dcvos);
+	stock = read_ok && lim_ok && (uint32_t)((v >> 8) & 0xff) == amp_dcvos && (uint32_t)((g >> 5) & 0x1f) == want_atten;
+	say_if(!stock || fix, "amp: levels %s: %s: 0x76 %#x (boost ceiling %#x; wanted %#x, stock 0xf0) 0x5f %#x (attenuation %d; target "
+	    "%u) 0x50 %#x 0x5a %#x 0x5b %#x 0x5c %#x (stock 0xc000 0x2d8e 0x6095 0x330b): %s\n", when, amp_dev[d].name, v,
+	    v < 0 ? 0 : (v >> 8) & 0xff, amp_dcvos, g, g < 0 ? -1 : (g >> 5) & 0x1f, want_atten, l[0], l[1], l[2], l[3],
+	    !read_ok ? "A READ FAILED" : loud ? "ABOVE TARGET" : !stock ? "NOT AT TARGET" : "OK");
 	if (!fix) {
 		return read_ok && !loud;
 	}
-	if (g >= 0 && ((g >> 5) & 0x1f) < 5) {
-		amp_update(a, 0x5f, 0x03e0, 5u << 5);
+	if (g >= 0 && (uint32_t)((g >> 5) & 0x1f) != want_atten) {
+		amp_update(a, 0x5f, 0x03e0, (uint16_t)(want_atten << 5));
 	}
 	if (v >= 0 && (uint32_t)((v >> 8) & 0xff) != amp_dcvos && ((uint32_t)((v >> 8) & 0xff) > amp_dcvos || amp_dcvos < 0xf0)) {
 		amp_update(a, 0x76, 0xff00, (uint16_t)(amp_dcvos << 8));
@@ -9476,15 +9483,18 @@ static void
 amp_gain_fields(unsigned d)
 {
 	unsigned a = amp_dev[d].addr;
+	uint32_t bias_w = 1u;
+	(void)PE_parse_boot_argn("iceamp_bias", &bias_w, sizeof(bias_w));
+	const uint32_t want_atten = (bias_w != 0u) ? (a == 0x37u ? 14u : 0u) : 5u;
 	int32_t g = amp_read(a, 0x5f), v = amp_read(a, 0x76);
-	bool g_low = g >= 0 && ((g >> 5) & 0x1f) < 5, v_high = v >= 0 && ((v >> 8) & 0xff) > 0xf0;
+	bool g_fix = g >= 0 && (uint32_t)((g >> 5) & 0x1f) != want_atten, v_high = v >= 0 && ((v >> 8) & 0xff) > 0xf0;
 
-	say("amp: %s: level fields: 0x5f %#x (attenuation %d; stock 5), 0x76 %#x (boost voltage field %#x; stock 0xf0)%s%s%s\n",
-	    amp_dev[d].name, g, g < 0 ? -1 : (g >> 5) & 0x1f, v, v < 0 ? 0 : (v >> 8) & 0xff,
-	    g < 0 || v < 0 ? ": A READ FAILED" : "", g_low ? ": attenuation UNDER stock, set to 5" : "",
+	say("amp: %s: level fields: 0x5f %#x (attenuation %d; target %u), 0x76 %#x (boost voltage field %#x; stock 0xf0)%s%s%s\n",
+	    amp_dev[d].name, g, g < 0 ? -1 : (g >> 5) & 0x1f, want_atten, v, v < 0 ? 0 : (v >> 8) & 0xff,
+	    g < 0 || v < 0 ? ": A READ FAILED" : "", g_fix ? ": attenuation set to target" : "",
 	    v_high ? ": boost voltage ABOVE stock, set to 0xf0" : "");
-	if (g_low) {
-		amp_update(a, 0x5f, 0x03e0, 5u << 5);
+	if (g_fix) {
+		amp_update(a, 0x5f, 0x03e0, (uint16_t)(want_atten << 5));
 	}
 	if (v_high) {
 		amp_update(a, 0x76, 0xff00, 0xf000);
@@ -11692,6 +11702,149 @@ tone_sum(struct snd_tone *t, int16_t *pcm)
 	tone_reset(t);
 	return sum;
 }
+/* Wave 7.29 (UniXNU/UniXNU-iceland IcelandAudioProbe.cpp): 5-stage bass-forward 6-speaker fixed-point DSP (icesnd_tone=2) */
+static const int64_t ice_bass_hp60[2][5] = {
+	{ 1065990377LL, -2131980755LL, 1065990377LL, -2131947876LL, 1058271809LL },
+	{ 1070507793LL, -2141015585LL, 1070507793LL, -2140982568LL, 1067306779LL },
+};
+static const int64_t ice_bass_eq[4][5] = {
+	{ 1080624042LL, -2127124357LL, 1046904979LL, -2127254899LL, 1053656655LL }, /* 115 Hz +9.0 dB low shelf */
+	{ 1083536540LL, -2124757252LL, 1041778318LL, -2124757252LL, 1051573034LL }, /* 175 Hz +5.5 dB bell */
+	{ 1000677855LL, -1703124145LL,  750840892LL, -1703124145LL,  677776923LL }, /* 1.8 kHz -4.0 dB bell */
+	{ 1181428322LL,  -307129461LL,  118599541LL,  -179677981LL,   98834559LL }, /* 10.5 kHz +1.5 dB shelf */
+};
+static const int64_t ice_bass_sub_lp[1][5] = {
+	{      60188LL,      120375LL,      60188LL, -2124625593LL, 1051124519LL }, /* 115 Hz LPF */
+};
+static const int64_t ice_bass_sub_bp[1][5] = {
+	{   15012006LL,           0LL,  -15012006LL, -2116769861LL, 1043717813LL }, /* 195 Hz Q=0.90 BPF */
+};
+static const uint16_t ice_bass_comp_q14[33] = {
+	34627u, 34627u, 34627u, 27308u, 22979u, 20100u, 18017u, 16425u,
+	15161u, 14126u, 13261u, 12524u, 11887u, 11329u, 10837u, 10397u,
+	10002u,  9645u,  9320u,  9022u,  8749u,  8496u,  8263u,  8045u,
+	 7842u,  7653u,  7475u,  7307u,  7149u,  7001u,  6860u,  6726u,  6599u,
+};
+static struct {
+	int64_t hp[2][2][4];
+	int64_t eq[2][4][4];
+	int64_t sub_lp[1][4];
+	int64_t sub_bp[1][4];
+	uint32_t env_q16;
+	uint32_t quiet;
+	uint32_t gate_q12;
+} ice_bass_st;
+
+static inline int64_t
+ice_bass_bq(int64_t x, int64_t (*st)[4], const int64_t (*k)[5], unsigned count)
+{
+	for (unsigned s = 0; s < count; s++) {
+		int64_t *z = st[s];
+		const int64_t *c = k[s];
+		const int64_t acc = c[0] * x + c[1] * z[0] + c[2] * z[1] - c[3] * z[2] - c[4] * z[3];
+		int64_t y = (acc >= 0) ? ((acc + (1LL << 29)) >> 30) : -((-acc + (1LL << 29)) >> 30);
+		if (y > (1LL << 29)) y = (1LL << 29);
+		else if (y < -(1LL << 29)) y = -(1LL << 29);
+		z[1] = z[0]; z[0] = x;
+		z[3] = z[2]; z[2] = y;
+		x = y;
+	}
+	return x;
+}
+
+static void
+tone_run_bass(struct snd_tone *t, int16_t *pcm, uint32_t frames, uint32_t cap, uint32_t vol)
+{
+	if (vol != t->vol_to) {
+		t->vol_to = vol;
+		t->vol_left = 480;
+		t->vol_step = (int32_t)((int64_t)vol - t->vol) / 480;
+	}
+	const int32_t cap32 = (int32_t)(cap > 29204u ? 29204u : cap);
+	const int32_t knee = (cap32 * 23000) / 29204;
+	const int32_t head = cap32 > knee ? (cap32 - knee) : 1;
+
+	for (uint32_t f = 0; f < frames; f++, pcm += 2) {
+		int32_t al = pcm[0] < 0 ? -pcm[0] : pcm[0];
+		int32_t ar = pcm[1] < 0 ? -pcm[1] : pcm[1];
+		int32_t mag = al > ar ? al : ar;
+		if (mag < 10) {
+			if (ice_bass_st.quiet < 4800u) ice_bass_st.quiet++;
+			if (ice_bass_st.quiet >= 4800u) {
+				if (ice_bass_st.gate_q12 > 8u) {
+					ice_bass_st.gate_q12 -= 8u;
+				} else {
+					bzero(&ice_bass_st, sizeof(ice_bass_st));
+					if (t->vol_left != 0) {
+						t->vol = --t->vol_left == 0 ? t->vol_to : (uint32_t)((int64_t)t->vol + t->vol_step);
+					}
+					pcm[0] = 0;
+					pcm[1] = 0;
+					continue;
+				}
+			}
+		} else {
+			ice_bass_st.quiet = 0u;
+			if (ice_bass_st.gate_q12 < 4096u) {
+				ice_bass_st.gate_q12 = (ice_bass_st.gate_q12 + 32u > 4096u) ? 4096u : (ice_bass_st.gate_q12 + 32u);
+			}
+		}
+
+		int64_t lx = ice_bass_bq((int64_t)pcm[0] << 12, ice_bass_st.hp[0], ice_bass_hp60, 2u);
+		int64_t rx = ice_bass_bq((int64_t)pcm[1] << 12, ice_bass_st.hp[1], ice_bass_hp60, 2u);
+
+		int32_t la = (int32_t)((lx >= 0 ? lx : -lx) >> 12);
+		int32_t ra = (int32_t)((rx >= 0 ? rx : -rx) >> 12);
+		int32_t cm = la > ra ? la : ra;
+		if (cm > 32768) cm = 32768;
+		const uint32_t cm_q16 = (uint32_t)cm << 16;
+		if (cm_q16 > ice_bass_st.env_q16) {
+			ice_bass_st.env_q16 += (cm_q16 - ice_bass_st.env_q16) >> 7;
+		} else {
+			ice_bass_st.env_q16 -= (ice_bass_st.env_q16 - cm_q16) >> 13;
+		}
+		const uint32_t el = ice_bass_st.env_q16 >> 16;
+		const uint32_t idx = el >> 10;
+		uint32_t gq14 = (idx >= 32u) ? ice_bass_comp_q14[32] :
+		    (uint32_t)(ice_bass_comp_q14[idx] + (((int32_t)ice_bass_comp_q14[idx + 1u] - (int32_t)ice_bass_comp_q14[idx]) * (int32_t)(el & 1023u) >> 10));
+		lx = (lx * (int64_t)gq14 + (lx >= 0 ? 8192LL : -8192LL)) >> 14;
+		rx = (rx * (int64_t)gq14 + (rx >= 0 ? 8192LL : -8192LL)) >> 14;
+
+		const int64_t mono = (lx + rx) >> 1;
+		const int64_t sub = ice_bass_bq(mono, ice_bass_st.sub_lp, ice_bass_sub_lp, 1u);
+		const int64_t sub_abs = sub >= 0 ? sub : -sub;
+		const int64_t shaped = (sub_abs * 67108864LL) / (sub_abs + 67108864LL);
+		const int64_t harm = ice_bass_bq(shaped, ice_bass_st.sub_bp, ice_bass_sub_bp, 1u);
+		const int64_t hmix = (harm * 9LL) >> 3;
+		lx += hmix;
+		rx += hmix;
+
+		lx = ice_bass_bq((lx * 27LL) >> 5, ice_bass_st.eq[0], ice_bass_eq, 4u);
+		rx = ice_bass_bq((rx * 27LL) >> 5, ice_bass_st.eq[1], ice_bass_eq, 4u);
+		if (ice_bass_st.gate_q12 < 4096u) {
+			lx = (lx * (int64_t)ice_bass_st.gate_q12) >> 12;
+			rx = (rx * (int64_t)ice_bass_st.gate_q12) >> 12;
+		}
+		if (t->vol_left != 0) {
+			t->vol = --t->vol_left == 0 ? t->vol_to : (uint32_t)((int64_t)t->vol + t->vol_step);
+		}
+		int64_t ch[2] = { lx, rx };
+		for (unsigned c = 0; c < 2; c++) {
+			int32_t v = (int32_t)((ch[c] + (ch[c] >= 0 ? 2048LL : -2048LL)) >> 12);
+			int32_t neg = v < 0;
+			int32_t a = neg ? -v : v;
+			if (a > knee) {
+				int32_t over = a - knee;
+				a = knee + (int32_t)(((int64_t)head * over) / (over + head));
+			}
+			if (a > cap32) a = cap32;
+			int64_t s = (int64_t)(neg ? -a : a) * (int64_t)t->vol;
+			int64_t o = (s + (s >= 0 ? (1LL << 23) : -(1LL << 23))) >> 24;
+			pcm[c] = (int16_t)TN_CLAMP(o, (int64_t)cap);
+		}
+	}
+}
+
 /* TONE97-END */
 
 /* the built-in speakers' volume as macOS set it (24 fraction bits); true: it is applied here, after the tone curve */
@@ -11718,7 +11871,7 @@ iceland_snd_latency(void)
 	uint32_t w = 1;
 
 	(void)PE_parse_boot_argn("icesnd_tone", &w, sizeof(w));
-	return w == 1 ? 4 * SND_PIECE_FRAMES + TN_LOOK * TN_CHUNK : 0;
+	return w != 0 ? 4 * SND_PIECE_FRAMES + TN_LOOK * TN_CHUNK : 0;
 }
 
 /* kern.icesnd_tone: 1 the tone curve plays, 0 the old path does; written by root it changes over at once (with icesnd_tone=1) */
@@ -11733,7 +11886,7 @@ snd_tone_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused 
 		if (!snd_vol_here) {
 			return ENOTSUP;         /* icesnd_tone=0 on the line (or no sound service): there is no curve to turn on */
 		}
-		ice_snd_tone = want != 0;
+		ice_snd_tone = (want == 2) ? 2 : (want != 0 ? 1 : 0);
 	}
 	return error;
 }
@@ -12472,7 +12625,7 @@ snd_service(struct gchan *apps)
 	snd_head = snd_tail = snd_lost = 0;
 	tone_done_in = tone_done_out = 0;
 	(void)PE_parse_boot_argn("icesnd_tone", &tone_w, sizeof(tone_w));
-	if (tone_w == 1 && (tone = (struct snd_tone *)kalloc_data(sizeof(*tone), Z_WAITOK | Z_ZERO)) != NULL) {
+	if (tone_w != 0 && (tone = (struct snd_tone *)kalloc_data(sizeof(*tone), Z_WAITOK | Z_ZERO)) != NULL) {
 		tone_got = tone_sum(tone, (int16_t *)c2.buf);
 		if (tone_got != TN_SUM) {
 			kfree_data(tone, sizeof(*tone));
@@ -12480,7 +12633,7 @@ snd_service(struct gchan *apps)
 		}
 	}
 	if (tone == NULL || !snd_vol_here) {
-		ice_snd_tone = tone != NULL;    /* (a new start keeps what kern.icesnd_tone says) */
+		ice_snd_tone = (tone != NULL) ? (tone_w == 2 ? 2 : 1) : 0; /* (a new start keeps what kern.icesnd_tone says) */
 	}
 	if (tone == NULL && snd_vol_here) {     /* (only if a new start lost its curve: a period the device left alone passes) */
 		snd_vol_here = false;
@@ -12823,8 +12976,12 @@ snd_service(struct gchan *apps)
 			if (tone != NULL) {
 				uint64_t t1 = now_us();
 
-				tone_run(tone, pcm, SND_PIECE_FRAMES, snd_cap, (uint32_t)(((uint64_t)snd_dev_vol * snd_vol_q15) >> 15),
-				    ice_snd_tone != 0);
+				if (ice_snd_tone == 2) {
+					tone_run_bass(tone, pcm, SND_PIECE_FRAMES, snd_cap, (uint32_t)(((uint64_t)snd_dev_vol * snd_vol_q15) >> 15));
+				} else {
+					tone_run(tone, pcm, SND_PIECE_FRAMES, snd_cap, (uint32_t)(((uint64_t)snd_dev_vol * snd_vol_q15) >> 15),
+					    ice_snd_tone != 0);
+				}
 				tone_us += now_us() - t1;
 				for (uint32_t i = 0; i < 2 * SND_PIECE_FRAMES; i++) {
 					peak_out = GREATER(peak_out, (uint32_t)(pcm[i] < 0 ? -pcm[i] : pcm[i]));

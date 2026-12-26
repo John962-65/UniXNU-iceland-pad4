@@ -78,6 +78,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/redwood_input.h>
 #include <sys/reboot.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 
 #include "hakios_iceland_charger_plan.h"
@@ -1352,6 +1353,7 @@ mean_of(unsigned n, uint32_t every_ms)
 #define USB_ADAP_TYPE           7
 #define OPLUS_INPUT_CURR_LIMIT  5
 #define OPLUS_VBUS_COLLAPSE     9
+#define OPLUS_SET_FCC           66      /* 0x42: OPLUS_SET_FCC (uA, e.g. 5000000 for 5 A USB-PD unlock) */
 #define OPLUS_CHG_EN            70
 #define OPLUS_SET_PDO           71
 #define TYPE_CHANGES_MAX        5
@@ -1367,8 +1369,31 @@ static struct {
 	/* icebatt=6 */
 	bool en_done;           /* the charge enable was set in this attach (to !stopped) */
 	bool stop_mv;           /* the guard stopped charging for the battery's voltage */
+	bool fcc_unlocked;      /* Wave 7.29: OPLUS_SET_FCC (0x42 = 5 A) sent on this attach */
+	bool limit_hold;        /* Wave 7.29: paused by kern.unixnu_charge_limit bypass charging */
 	uint32_t en_writes;     /* charge enable writes this boot, both ways */
 } chg;
+
+/* Wave 7.29 (UniXNU-iceland 019976f + MiaM1ku/UniXNU #427): 27W USB-PD FCC unlock + manual charge limit bypass */
+static TUNABLE(uint32_t, icechg_pd27w, "icechg_pd27w", 1);
+static uint32_t unixnu_charge_limit = 0;
+static int
+sysctl_unixnu_charge_limit(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int want = 0, changed = 0;
+	int err = sysctl_io_number(req, (int)unixnu_charge_limit, sizeof(int), &want, &changed);
+	if (err != 0 || !changed) {
+		return err;
+	}
+	if (want != 0 && (want < 50 || want > 95)) {
+		return EINVAL;
+	}
+	unixnu_charge_limit = (uint32_t)want;
+	say("charger: kern.unixnu_charge_limit set to %u%%\n", unixnu_charge_limit);
+	return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_charge_limit, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_unixnu_charge_limit, "IU", "Wave 7.29: manual charge limit percent (0=off, 50..95)");
 
 static uint32_t chg_stage;      /* the icebatt= stage, 5 or 6 here */
 
@@ -1444,6 +1469,7 @@ read_state(struct icechg_state *s, uint32_t *icl_ua, uint32_t *fcc_ma, uint32_t 
 		}
 		s->sdp900 = sdp_word == 1;
 	}
+	s->pd27w = (icechg_pd27w != 0);
 }
 
 /* the step just written holds: no VBUS collapse, and VBUS at or above the point */
@@ -1596,8 +1622,15 @@ charger_decide(void)
 	say("charger: AS FOUND: adapter %u (%s), usb type %u, VBUS %u mV, source max %u mA, input limit %u mA, charge limit "
 	    "%u mA, battery %u mV%s\n", s.adapter, icechg_adapter_name(s.adapter), usb_type, s.vbus_mv, s.source_ma, s.icl_ma,
 	    fcc_ma, s.batt_mv, s.have ? "" : " (a value NOT ANSWERED)");
-	if (chg_stage >= 6) {
+	if (chg_stage >= 6 && !(icechg_pd27w != 0 && (icechg_kind_of(s.adapter) == ICECHG_PD || s.pd_contract))) {
 		fcc_lower(s.adapter, fcc_ma);
+	}
+	if (icechg_pd27w != 0 && !s.hold && !chg.fcc_unlocked &&
+	    (icechg_kind_of(s.adapter) == ICECHG_PD || s.pd_contract)) {
+		chg.fcc_unlocked = true;
+		if (set_property(OP_OPLUS_SET, OPLUS_SET_FCC, 5000000u, "OPLUS 5A FCC unlock")) {
+			say("charger: PD 27W: OPLUS_SET_FCC (0x42) = 5000 mA applied\n");
+		}
 	}
 	icechg_plan(&s, &p);
 	if (p.ask_9v) {
@@ -1654,7 +1687,7 @@ charger_poll(void)
 		if (chg.seen) {
 			say("charger: gone (after %u type changes); the firmware starts the next attach with its defaults\n", chg.changes);
 		}
-		chg.seen = chg.stopped = chg.low = chg.ours_9v = chg.failed_9v = chg.en_done = chg.stop_mv = false;
+		chg.seen = chg.stopped = chg.low = chg.ours_9v = chg.failed_9v = chg.en_done = chg.stop_mv = chg.fcc_unlocked = chg.limit_hold = false;
 		chg.ours_icl_ma = chg.fw_icl_ua = chg.changes = chg.over = 0;
 		return;
 	}
@@ -1710,6 +1743,22 @@ charger_poll(void)
 		/* the owner's stage B guard; at the attach's first poll the charge enable is set either way */
 		bool fresh = gauge_ok && have_v;
 		bool want = icechg_enable_want(chg.stopped, chg.stop_mv, fresh, t, gauge[2], v / 1000);
+		uint32_t lim = unixnu_charge_limit;
+		if (lim >= 50u && lim <= 95u && gauge_ok) {
+			uint32_t soc = gauge[3] / 100u;
+			if (!chg.limit_hold && soc >= lim) {
+				chg.limit_hold = true;
+				say("charger: charge limit %u%% reached (soc %u%%): pausing charging\n", lim, soc);
+			} else if (chg.limit_hold && soc + 5u <= lim) {
+				chg.limit_hold = false;
+				say("charger: charge limit hysteresis cleared (soc %u%% <= %u%%): resuming\n", soc, lim - 5u);
+			}
+			if (chg.limit_hold) {
+				want = false;
+			}
+		} else if (chg.limit_hold) {
+			chg.limit_hold = false;
+		}
 
 		if (!chg.en_done || want == chg.stopped) {
 			bool was_stopped = chg.stopped, by_mv = fresh && gauge[2] > ICECHG_EN_BATT_MV;

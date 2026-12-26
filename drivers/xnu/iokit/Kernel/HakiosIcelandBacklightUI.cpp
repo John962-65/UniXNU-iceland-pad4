@@ -78,12 +78,27 @@ blui_value(uint32_t now)
 }
 
 static uint32_t
+blui_floor(void)
+{
+	static int cached = -1;
+	if (cached < 0) {
+		uint32_t fl = 80u; /* Wave 7.29 (yzddmr6 5ee17419): slider bottom = dim panel floor, never pitch black */
+		(void)PE_parse_boot_argn("icebl_floor", &fl, sizeof(fl));
+		if (fl > 400u) fl = 400u;
+		cached = (int)fl;
+	}
+	return (uint32_t)cached;
+}
+
+static uint32_t
 blui_map(uint32_t value)
 {
 	uint64_t f = value > BLUI_FULL ? BLUI_FULL : value;
-	uint64_t level = (uint64_t)BLUI_MAX * f * f / ((uint64_t)BLUI_FULL * BLUI_FULL);
+	uint32_t fl = blui_floor();
+	uint64_t span = BLUI_MAX > fl ? (uint64_t)(BLUI_MAX - fl) : 0ULL;
+	uint64_t level = (uint64_t)fl + span * f * f / ((uint64_t)BLUI_FULL * BLUI_FULL);
 
-	return value != 0 && level == 0 ? 1 : (uint32_t)level;
+	return (value != 0 && level == 0) ? 1u : (uint32_t)level;
 }
 
 static void

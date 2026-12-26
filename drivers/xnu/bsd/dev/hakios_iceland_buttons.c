@@ -301,6 +301,27 @@ static uint32_t debounce_looks = 3;     /* icebuttons_debounce */
  * reports the kept-back release first (never a key left down). macOS only.
  */
 static uint32_t hold_ms = 420;          /* icebuttons_hold */
+/* Wave 7.29: rotation-aware volume keys (yzddmr6 #813) + screen-on power long-press shutdown (GuangYiDing #94) */
+static TUNABLE(uint32_t, icebtn_rotvol, "icebtn_rotvol", 1);
+static TUNABLE(uint32_t, icebtn_pwroff, "icebtn_pwroff", 1);
+static uint32_t btn_fbrotate = 0;
+static bool pwroff_fired = false;
+extern int reboot_kernel(int howto, char *message);
+static void
+pwroff_thread(void *arg __unused, wait_result_t wr __unused)
+{
+	say("power long-press (>= 3 s): initiating clean macOS shutdown (icebtn_pwroff=1)\n");
+	(void)reboot_kernel(0x0008 /* RB_HALT */, "power button long-press");
+}
+static uint32_t
+effective_record(uint32_t rec)
+{
+	if (icebtn_rotvol != 0 && (btn_fbrotate == 180u || btn_fbrotate == 270u)) {
+		if (rec == REDWOOD_BUTTON_VOLUME_UP) return REDWOOD_BUTTON_VOLUME_DOWN;
+		if (rec == REDWOOD_BUTTON_VOLUME_DOWN) return REDWOOD_BUTTON_VOLUME_UP;
+	}
+	return rec;
+}
 
 static struct button {
 	const char *name;
@@ -404,6 +425,17 @@ look(struct button *b, bool pressed)
 	}
 #endif
 	if (pressed == b->down) {
+		/* Wave 7.29 (GuangYiDing #94): screen-on Power long-press (>= 3000 ms) clean shutdown */
+		if (b == &power && pressed && icebtn_pwroff != 0 && !pwroff_fired && b->since != 0) {
+			absolutetime_to_nanoseconds(now - b->since, &held);
+			if (held >= 3000ULL * NSEC_PER_MSEC) {
+				pwroff_fired = true;
+				thread_t th = THREAD_NULL;
+				if (kernel_thread_start(pwroff_thread, NULL, &th) == KERN_SUCCESS) {
+					thread_deallocate(th);
+				}
+			}
+		}
 		return;
 	}
 	b->down = pressed;
@@ -418,10 +450,11 @@ look(struct button *b, bool pressed)
 		    held / NSEC_PER_MSEC);
 	}
 	hakios_iceland_tsens_irq_kick();        /* PMT1: a key ends the CPU governor's long rest (icetherm_irq=1; else nothing) */
-	redwood_touch_post(pressed ? REDWOOD_BUTTON_DOWN : REDWOOD_BUTTON_UP, b->record, 0, 0);
+	const uint32_t rec = effective_record(b->record);
+	redwood_touch_post(pressed ? REDWOOD_BUTTON_DOWN : REDWOOD_BUTTON_UP, rec, 0, 0);
 #if defined(XNU_TARGET_OS_OSX)
 	/* volume up / down: consumer usages 0xE9 / 0xEA; power is left out there unless icehid_power=1 (or 2..4: shortcuts) */
-	iceland_hid_button(b->record, pressed);
+	iceland_hid_button(rec, pressed);
 	if (pressed) {
 		extern void hakios_user_active(const char *why);
 
@@ -852,7 +885,8 @@ icebuttons_thread(void *parameter, __unused wait_result_t result)
 	}
 	say("step 4: the inputs\n");
 	if (pon_ok) {
-		pon_setup();
+		(void)PE_parse_boot_argn("fbrotate", &btn_fbrotate, sizeof(btn_fbrotate));
+	pon_setup();
 	}
 	if (pin_ok) {
 		pin_setup();

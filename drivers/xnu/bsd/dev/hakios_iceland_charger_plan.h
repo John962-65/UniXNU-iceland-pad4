@@ -37,7 +37,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define ICECHG_TOP_MA           2000u   /* the ladder's top; PD at 5 V and 9 V */
+#define ICECHG_TOP_MA           2000u   /* the ladder's top; PD at 5 V and 18 W mode */
+#define ICECHG_PD27W_TOP_MA     3000u   /* Wave 7.29 (UniXNU-iceland 019976f): 9 V x 3 A = 27 W USB-PD */
 #define ICECHG_9V_MV            9000u
 #define ICECHG_5V_MV            5000u
 #define ICECHG_HIGH_MV          7000u   /* VBUS above this: a 9 V contract */
@@ -58,6 +59,7 @@ struct icechg_state {
 	bool tried_9v;          /* 9 V is in force by this driver, or was asked in this attach and did not hold */
 	bool pd_contract;       /* S16 K6 DK-04: UCSI says a PD contract and we sink (icebatt_pd9any); false = the plan as before */
 	bool sdp900;            /* S17 icebatt_sdp900 (code default 1; =0 the plan as before): an SDP port may be raised to 900 mA */
+	bool pd27w;             /* Wave 7.29 icechg_pd27w (default 1): allow 9 V PD input up to 3000 mA (27 W) */
 };
 
 struct icechg_plan {
@@ -87,7 +89,7 @@ icechg_adapter_name(uint32_t adapter)
 static inline uint32_t
 icechg_next_step(uint32_t from_ma, uint32_t cap_ma)
 {
-	static const uint32_t steps[] = { 500, 900, 1200, 1350, 1500, 1750, ICECHG_TOP_MA };
+	static const uint32_t steps[] = { 500, 900, 1200, 1350, 1500, 1750, ICECHG_TOP_MA, 2250, 2500, 2750, ICECHG_PD27W_TOP_MA };
 
 	for (unsigned i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
 		if (steps[i] > from_ma) {
@@ -161,8 +163,9 @@ icechg_plan(const struct icechg_state *s, struct icechg_plan *p)
 		p->why = "PD at 5 V, the battery under 4500 mV: 9 V asked, the input limit as the firmware has it";
 		return;
 	}
-	/* the input current: up to what the source gives, at most the ladder's top, in the ladder's steps */
-	cap = s->source_ma < ICECHG_TOP_MA ? s->source_ma : ICECHG_TOP_MA;
+	/* the input current: up to what the source gives, at most the ladder's top (3000 mA at 9 V PD when pd27w), in steps */
+	uint32_t max_ma = (s->pd27w && kind == ICECHG_PD && high) ? ICECHG_PD27W_TOP_MA : ICECHG_TOP_MA;
+	cap = s->source_ma < max_ma ? s->source_ma : max_ma;
 	for (step = icechg_next_step(s->icl_ma, cap); step != 0; step = icechg_next_step(step, cap)) {
 		top = step;
 	}
