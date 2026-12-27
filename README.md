@@ -10,8 +10,8 @@ space with an xnu kernel built from Apple's open source release plus the changes
 
 ## Status (27 December 2026)
 
-Current installed release on tablet storage: **`install-7.33-sipoff`** (**macOS 27.3.1 / `26C91`**, kernel
-`wave733-26C91` `1c542d15` — Waves 7.30–7.33 on top of `install-7.29r2-sipoff` `ad964258`, `105` prelinked kexts),
+Current installed release on tablet storage: **`install-7.33r2-sipoff`** (**macOS 27.3.1 / `26C91`**, kernel
+`wave733-26C91` `b5bba991` — Waves 7.30–7.33 on top of `install-7.29r2-sipoff` `ad964258`, `105` prelinked kexts),
 paired with `ss-w727` (`iceos_slot=2` zero-GPT-touch A/B slot-B storage support), `ath12k-w727.o` (`878bce6d`,
 AWDL/AirDrop engine + Peach WCN7880/QCC2072 RX-descriptor adaptation + `mon_vdev`/`hw_scan` hardening),
 `qcomiris-w730.o` (`QcomIris` PR #4/#6 + linear output & session persistence), GPU/user-space add-on
@@ -19,21 +19,26 @@ AWDL/AirDrop engine + Peach WCN7880/QCC2072 RX-descriptor adaptation + `mon_vdev
 SIMD8x8 + BinaryArchive + OpenCL/GL, `unixnu-corefp-helper` + `libunixnu_music_bridge.dylib` for Apple Music FairPlay,
 `org.iceland.w729tweaks.plist`, `UniXNU/AppleAuthStore` PRs `#6`–`#10`, and `26C91`-targeted `bluetoothd` +
 `QcaBTType0.dylib`), ADT variant `configs/install-7.27-sipoff-adt-variant.toml` (`26C91` OS volume UUID
-`F0E48403-5DA1-4FCB-9A47-9ECA8B7D9D5A`), and boot line `configs/install-7.33-sipoff-kernel-args.toml` (`934 B`,
+`F0E48403-5DA1-4FCB-9A47-9ECA8B7D9D5A`), and boot line `configs/install-7.33r2-sipoff-kernel-args.toml` (`934 B`,
 67 words — `iceappleid=1`, `platform-sleep=1`, `pogo-kbd=4`, `pogo-w=1`). RAM-boot verified in `w733b` (`0` panics,
 `0` SMMU/PAC faults, 100% DPU zero-copy `690/690` + `986/986` relbuf dispatches, live DFPS `120→144→90→120 Hz`,
 **11.03 GiB** usable RAM on 12 GB OPD2513, `107` Prime `4.608 GHz` turbo ticks, 5-pipe 4-layer HW overlays, SuperVOOC
 2.0 `master=0x49(1) slave=0x49(1)`, `ADID`/`AMSACCOUNTSD` enabled, `DPU_PCC en=0`, SpeakerBoost 7.0 `mode=2 active=1`)
-and flashed to `macos-boot` on 27 Dec 2026 (`s4-slot-i806`, `0e5aaa69…`, `outside v2 = 68fa088a`, `ro-baseline` PASS,
-keeping `install-7.32-sipoff` in `i805`, `install-7.31-sipoff` in `i804`, `install-7.30-sipoff` in `i803`, and
+with the maker's **3.3 A (`3300 mA`) PD battery FCC safety cap** restored in `b5bba991` (removing the 5 A `OPLUS_SET_FCC` raise from `7.29`/`7.32`), and flashed to `macos-boot` on 27 Dec 2026 (`s4-slot-i807`, `47f25471…`, `outside v2 = 68fa088a`, `ro-baseline` PASS,
+keeping `install-7.33-sipoff` in `i806`, `install-7.32-sipoff` in `i805`, `install-7.31-sipoff` in `i804`, `install-7.30-sipoff` in `i803`, and
 `install-7.29r2-sipoff` in `i802` intact for instant rollback). Earlier `install-7.29r2-sipoff` remains in git history at
 `61ecc9f3`, `install-7.28-sipoff` at `6f37371`, `install-7.27r2-sipoff` at `c5cacc2`, `install-7.27-sipoff` at `a14ab9cf`, `install-7.26-sipoff` at
 `3eb90822`, `install-7.25-sipoff` at
 `334d32b4`, `install-7.24-sipoff` at `ccf43d8f`, `install-7.23-sipoff` at `fb159f43`, `kernel-c6-721` at `b30c7987`,
 `install-7.20-sipoff` at `e7170a70`, `install-7.16r5e` at `a059578f`.
 
-Highlights since `install-7.29r2-sipoff` (`ad964258`..`1c542d15`, Waves 7.30–7.33 — DPU 13.0 Live DFPS & 4-Layer HW Overlays, 12 GB +401 MiB High-RAM Recovery & VM16K Base, Prime 4.608 GHz Turbo, Full 67W Dual-SC8547D SuperVOOC 2.0, Pogo Wake + MTCompactV7 + Hall Lid, SpeakerBoost 7.0, NMAdrenoMetal & CoreFP):
+Highlights since `install-7.29r2-sipoff` (`ad964258`..`b5bba991`, Waves 7.30–7.33r2 — DPU 13.0 Live DFPS & 4-Layer HW Overlays, 12 GB +401 MiB High-RAM Recovery & VM16K Base, Prime 4.608 GHz Turbo, Full 67W Dual-SC8547D SuperVOOC 2.0, Pogo Wake + MTCompactV7 + Hall Lid, SpeakerBoost 7.0, NMAdrenoMetal & CoreFP):
 
+- **PD Battery FCC Safety Fix (`hakios_iceland_battery.c`, `b5bba991` / `install-7.33r2-sipoff`)**:
+  removes the Wave 7.29 / 7.32 `OPLUS_SET_FCC = 5000000 uA` (5 A) raise in both `charger_decide()` and
+  `iceland_battmgr_prepare_sleep_fastcharge()`, restoring unconditional `fcc_lower()` enforcement of the maker's
+  stock `OPD2513` table (`hakios_iceland_charger_plan.h`: **3.3 A / `3300 mA` PD**, `2200 mA` non-PD, `1600 mA` CDP,
+  `600 mA` SDP) while keeping 9V/3A (27W) USB-PD VBUS input negotiation (`icechg_pd27w=1`) for system-load headroom.
 - **DPU 13.0 Live `60 / 90 / 120 / 144 Hz` DFPS + 4-Layer HW Overlays (`hakios_iceland_dpu.c`, `NativeLegacyDisplay.cpp`, `HakiosIcelandBacklightUI.cpp`)**:
   factory `XN251_P_D_A0024` DSC timings for `60 / 90 / 120 / 144 Hz` exposed in macOS Displays modes, RW sysctl
   `hw.iceland.dpu_dfps_hz`, and IOKit `dpu-dfps-set`; heap-allocated 4-layer hardware overlay engine (`DMA1..DMA5`,
@@ -61,8 +66,8 @@ Highlights since `install-7.28-sipoff` (`f41017d7`..`ad964258`, Wave 7.29 — 6-
   per-amp attenuation (`iceamp_bias=1` default: 4× woofers `0x34`/`0x36` at `0.0 dB`, 2× tweeters `0x37` at `-7.0 dB`)
   and adds a 5-stage fixed-point bass-forward speaker DSP mode (`icesnd_tone=2`, live-switchable via
   `kern.icesnd_tone=0|1|2`, strictly clamped to `snd_cap`).
-- **USB-PD 9V/27W + 5A OEM FCC & Bypass Charging (`hakios_iceland_battery.c`, `hakios_iceland_charger_plan.h`)**:
-  enables OEM 5A FCC (`0x300 / 0x42 = 5000000 uA`) and 9V/3A USB-PD negotiation (`icechg_pd27w=1` default) plus a live
+- **USB-PD 9V/27W Input & Bypass Charging (`hakios_iceland_battery.c`, `hakios_iceland_charger_plan.h`)**:
+  enables 9V/3A USB-PD input negotiation (`icechg_pd27w=1` default; the temporary 5A FCC raise from `7.29` was removed in `install-7.33r2-sipoff` to enforce the maker's 3.3 A PD battery FCC cap) plus a live
   `kern.unixnu_charge_limit` sysctl (`0` = off, `50..95`% with 5% hysteresis) for desk/bypass charging.
 - **Expanded Prelink to `105` Kexts (`0` unresolved)**: adds `AppleUSBAudio`, USB-C CDC NCM/ECM + ASIX/Realtek Ethernet
   (`cdc`, `AppleUSBHostMergeProperties`, `cdc.ncm`, `cdc.ecm`, `ethernet.asix`, `realtek8153patcher`), and

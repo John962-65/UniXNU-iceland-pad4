@@ -1,5 +1,19 @@
 # Changelog
 
+## install-7.33r2-sipoff (27 December 2026) — commit `b5bba991`
+
+- **Battery Charging Safety Fix — Maker 3.3 A PD FCC Cap Restored (`hakios_iceland_battery.c`)**:
+  - Removed the Wave 7.29 `OPLUS_SET_FCC = 5000000 uA` (5 A) raise and `fcc_unlocked` bypass in `charger_decide()`,
+    restoring unconditional `fcc_lower(s.adapter, fcc_ma)` enforcement of the maker's `OPD2513` table
+    (`hakios_iceland_charger_plan.h`: **3300 mA = 3.3 A** for PD, `2200 mA` non-PD, `1600 mA` CDP, `600 mA` SDP).
+  - Updated `iceland_battmgr_prepare_sleep_fastcharge()` to cap battery FCC at `3300000 uA` (PD) / `2200000 uA`
+    (non-PD) instead of `5000000 uA` / `3000000 uA`.
+  - Retained 9V/3A (`27 W`) USB-PD VBUS input negotiation (`icechg_pd27w=1`) for system-load headroom while strictly
+    capping battery charge current at 3.3 A.
+- **Storage Flash**: rebuilt `wave733-26C91` (`b5bba991`, `W=6fa68717`), built `install-7.33r2-sipoff` (`47f25471…`),
+  and flashed to `macos-boot` (`s4-slot-i807`, `outside v2 = 68fa088a`, `ro-baseline` PASS; `i806`/`i805`/`i804`/`i803`/`i802`
+  intact for instant rollback; exact kernel source reconstruction verified across 6346 files).
+
 ## install-7.33-sipoff (27 December 2026) — commit `1c542d15`
 
 - **DPU 13.0 Live `60 / 90 / 120 / 144 Hz` DFPS & 4-Layer HW Overlays (`hakios_iceland_dpu.c`, `NativeLegacyDisplay.cpp`, `HakiosIcelandBacklightUI.cpp`)**:
@@ -59,7 +73,7 @@
   (`iceamp_bias=1`: 4× woofers `0.0 dB`, 2× tweeters `-7.0 dB`) and live-switchable `icesnd_tone=2` 5-stage bass DSP
   (`kern.icesnd_tone=0|1|2`, cap-guarded).
 - **USB-PD 9V/27W + 5A FCC & Bypass Charge Limit (`hakios_iceland_battery.c`, `hakios_iceland_charger_plan.h`)**:
-  OEM 5A FCC (`0x42`) + 9V/27W PD negotiation (`icechg_pd27w=1`) and `kern.unixnu_charge_limit` (`0` or `50..95`% with 5%
+  9V/27W PD input negotiation (`icechg_pd27w=1`; temporary 5A FCC raise removed in `install-7.33r2-sipoff` in favor of maker's 3.3 A cap) and `kern.unixnu_charge_limit` (`0` or `50..95`% with 5%
   hysteresis).
 - **Prelink Expansion (`105` kexts, `0` unresolved)**: added `AppleUSBAudio`, USB-C CDC NCM/ECM, ASIX/Realtek USB
   Ethernet, and `IOGameControllerFamily` + `AppleGameControllerPersonality`.
