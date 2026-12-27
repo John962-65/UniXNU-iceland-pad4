@@ -1368,7 +1368,7 @@ mean_of(unsigned n, uint32_t every_ms)
 #define USB_ADAP_TYPE           7
 #define OPLUS_INPUT_CURR_LIMIT  5
 #define OPLUS_VBUS_COLLAPSE     9
-#define OPLUS_SET_FCC           66      /* 0x42: OPLUS_SET_FCC (uA, e.g. 5000000 for 5 A USB-PD unlock) */
+#define OPLUS_SET_FCC           66      /* 0x42: OPLUS_SET_FCC (uA, strictly capped at maker 3.3 A PD / 2.2 A non-PD) */
 #define OPLUS_CHG_EN            70
 #define OPLUS_SET_PDO           71
 #define TYPE_CHANGES_MAX        5
@@ -1384,12 +1384,11 @@ static struct {
 	/* icebatt=6 */
 	bool en_done;           /* the charge enable was set in this attach (to !stopped) */
 	bool stop_mv;           /* the guard stopped charging for the battery's voltage */
-	bool fcc_unlocked;      /* Wave 7.29: OPLUS_SET_FCC (0x42 = 5 A) sent on this attach */
 	bool limit_hold;        /* Wave 7.29: paused by kern.unixnu_charge_limit bypass charging */
 	uint32_t en_writes;     /* charge enable writes this boot, both ways */
 } chg;
 
-/* Wave 7.29 (UniXNU-iceland 019976f + MiaM1ku/UniXNU #427): 27W USB-PD FCC unlock + manual charge limit bypass */
+/* Wave 7.29/7.33r2: USB-PD 9V input ladder (maker 3.3 A PD FCC cap strictly kept) + manual charge limit bypass */
 static TUNABLE(uint32_t, icechg_pd27w, "icechg_pd27w", 1);
 static uint32_t unixnu_charge_limit = 0;
 static int
@@ -1645,15 +1644,9 @@ charger_decide(void)
 	say("charger: AS FOUND: adapter %u (%s), usb type %u, VBUS %u mV, source max %u mA, input limit %u mA, charge limit "
 	    "%u mA, battery %u mV%s\n", s.adapter, icechg_adapter_name(s.adapter), usb_type, s.vbus_mv, s.source_ma, s.icl_ma,
 	    fcc_ma, s.batt_mv, s.have ? "" : " (a value NOT ANSWERED)");
-	if (chg_stage >= 6 && !(icechg_pd27w != 0 && (icechg_kind_of(s.adapter) == ICECHG_PD || s.pd_contract))) {
+	if (chg_stage >= 6) {
+		/* Strictly enforce maker FCC limits (SDP 600, CDP 1600, PD 3300 mA = 3.3 A, other 2200 mA). Never raise to 5 A. */
 		fcc_lower(s.adapter, fcc_ma);
-	}
-	if (icechg_pd27w != 0 && !s.hold && !chg.fcc_unlocked &&
-	    (icechg_kind_of(s.adapter) == ICECHG_PD || s.pd_contract)) {
-		chg.fcc_unlocked = true;
-		if (set_property(OP_OPLUS_SET, OPLUS_SET_FCC, 5000000u, "OPLUS 5A FCC unlock")) {
-			say("charger: PD 27W: OPLUS_SET_FCC (0x42) = 5000 mA applied\n");
-		}
 	}
 	icechg_plan(&s, &p);
 	if (p.ask_9v) {
@@ -1710,7 +1703,7 @@ charger_poll(void)
 		if (chg.seen) {
 			say("charger: gone (after %u type changes); the firmware starts the next attach with its defaults\n", chg.changes);
 		}
-		chg.seen = chg.stopped = chg.low = chg.ours_9v = chg.failed_9v = chg.en_done = chg.stop_mv = chg.fcc_unlocked = chg.limit_hold = false;
+		chg.seen = chg.stopped = chg.low = chg.ours_9v = chg.failed_9v = chg.en_done = chg.stop_mv = chg.limit_hold = false;
 		chg.ours_icl_ma = chg.fw_icl_ua = chg.changes = chg.over = 0;
 		return;
 	}
@@ -3375,7 +3368,8 @@ iceland_battmgr_prepare_sleep_fastcharge(void)
 	int32_t rcEn = -99, rcFcc = -99, rcPd = -99;
 	(void)iceland_battmgr_oem_set_sync(OPLUS_CHG_EN, 1u, &rcEn);
 	const bool isPdCapable = (usbType >= 6 || pdSvooc > 0);
-	(void)iceland_battmgr_oem_set_sync(OPLUS_SET_FCC, isPdCapable ? 5000000u : 3000000u, &rcFcc);
+	/* Maker FCC cap: 3300 mA (3.3 A) max for PD, 2200 mA non-PD (matches icechg_fcc_row_ma) */
+	(void)iceland_battmgr_oem_set_sync(OPLUS_SET_FCC, isPdCapable ? 3300000u : 2200000u, &rcFcc);
 	if (isPdCapable && vbusMv < 7500) {
 		(void)iceland_battmgr_oem_set_sync(OPLUS_SET_PDO, 9000u, &rcPd);
 	}
