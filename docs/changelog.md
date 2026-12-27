@@ -1,5 +1,47 @@
 # Changelog
 
+## install-7.33-sipoff (27 December 2026) — commit `1c542d15`
+
+- **DPU 13.0 Live `60 / 90 / 120 / 144 Hz` DFPS & 4-Layer HW Overlays (`hakios_iceland_dpu.c`, `NativeLegacyDisplay.cpp`, `HakiosIcelandBacklightUI.cpp`)**:
+  factory `XN251_P_D_A0024` DSC timings for `60 / 90 / 120 / 144 Hz` exposed in macOS Displays modes, RW sysctl
+  `hw.iceland.dpu_dfps_hz`, and IOKit `dpu-dfps-set`; heap-allocated 4-layer hardware overlay engine (`DMA1..DMA5`,
+  `LM0..LM3` Stages 6..8, `9×32 MiB @ 0xA0000000`, overlay-only swap handling, `letterGeometry` guard, `hw.iceland.dpu_ov_enable`).
+- **12 GB OPD2513 High-RAM Maximization (+401.1 MiB) + `ICELAND_VM16K` Foundation (`arm_vm_init.c`, `machine_routines.c`, `pmap_data.h`, `pmap.c`, `vm_shared_region*.c`)**:
+  raised outside RAM run capacity `16 → 24`, added 3 verified 12 GB high-RAM banks (`+401.1 MiB`, all 7 `iceram_more`
+  runs = `826 MiB` hardware-verified at boot, lifting usable macOS RAM to `11.03 GiB`), and ported `iceland-vm16k.patch`
+  behind `#if defined(ICELAND_VM16K) && ICELAND_VM16K`.
+- **Prime `4.608 GHz` Turbo, `MTCompactV7` Pogo Gestures & `IOPMPowerSource` Telemetry (`hakios_iceland_cpu.c`, `hakios_iceland_gpu.c`, `IcelandHidProbe.cpp`, `RedwoodBattery.cpp`, `tools/padctl`)**:
+  perf-mode-gated `4.608 GHz` Prime boost (`hw.iceland.cpu_turbo_hits`), wired `iceland_mtp_active/feed` to `gMtp`
+  `MTCompactV7` for Pogo Cover trackpad gestures, exported 25 CPU/GPU/SuperVOOC/PerfMode telemetry keys on
+  `IOPMPowerSource` (`RedwoodBattery`), and added `tools/padctl`.
+- **Verification & Storage Flash**: RAM-boot `w733b` verified 100% DPU zero-copy (`690/690` frames, `986/986` relbuf
+  dispatches), live DFPS `120→144→90→120 Hz`, `hw.memsize=11,846,156,288` (`11.03 GiB`), `107` Prime turbo hits, 5-pipe
+  4-layer overlays, `0` panics/SMMU/PAC faults; flashed to `macos-boot` (`s4-slot-i806`, `0e5aaa69…`,
+  `outside v2 = 68fa088a`, `ro-baseline` PASS; exact kernel source reconstruction verified across 6346 files).
+
+## install-7.32-sipoff (27 December 2026) — commit `f1178d94`
+
+- **Full `UniXNU/UniXNU-iceland` (`38dd211`) Parity**: P-cluster `avoid_processor` scheduler migration (`sched_clutch.c`),
+  5 s shutdown swapfile cap (`kern_shutdown.c`) + WDT beat (`IOPMrootDomain.cpp`), full Pogo cover keyboard/trackpad wake
+  + Hall lid `GPIO98` clamshell (`IcelandPogoKeyboard.cpp`, `IcelandSleep.cpp`), full 67W Dual-SC8547D SuperVOOC 2.0 +
+  WCD939x USBSS mux + dark-charge standby (`IcelandSuperVooc.cpp`, `GeniI2c.c`, `kern.icesvooc`), and 4-tier `perf-mode`
+  (`0..3`) + `thermal-unlock` (`hw.iceland.perf_mode`, `hw.iceland.thermal_unlock`). Flashed to `s4-slot-i805` (`71d1a832…`).
+
+## install-7.31-sipoff (27 December 2026) — commit `6fd303c3`
+
+- **Closed-Loop SpeakerBoost 7.0 + `INSTALLCAND-731` (`NMAdrenoMetal` + `CoreFP`/`MusicBridge`)**: fixed OPD2513 6-amp
+  `acdb` (`74/78`) TDM_SRC `ctrl_data_out_enable=1 + delay=1` for `iceamp_sboost=2` (`hakios_iceland_adsp.c`); bundled
+  `NMAdrenoMetal` (`5b5e2af2`: RT, SIMD8x8, BinaryArchive, OpenCL/GL) + `unixnu-corefp-helper` +
+  `libunixnu_music_bridge.dylib` in `INSTALLCAND-731` (`8bceef63…` / trustcache `7170d2c6…`). Flashed to `s4-slot-i804`
+  (`34bd04c2…`).
+
+## install-7.30-sipoff (27 December 2026) — commit `893260fb`
+
+- **Display, Touch, BT, DP-Out & Audio Foundations**: `NT36536` Double-Tap to Wake (`icetouch_d2w=1`), SM8850P DPU 13.0
+  DSPP hardware PCC (`icedpu_pcc=0` default, live `kern.icedpu_pcc`), DPU cursor latch wait (`#824`), BLE flush buffer
+  (`#12`), USB-C empty-sleep wake fix, `DPO` 4-lane recovery (`#6`) + `2560×1440` HiDPI + skip redundant EDID (`#819`),
+  SuperVOOC & SpeakerBoost foundations, `qcomiris-w730.o`. Flashed to `s4-slot-i803` (`9627637a…`).
+
 ## install-7.29r2-sipoff (27 December 2026) — commit `ad964258` + `INSTALLCAND-729`
 
 - **Embedded Wave 7.29 Userland Tweaks in `gpu.addon` (`INSTALLCAND-729`, `6ea43082…`, `84` members)**: added
