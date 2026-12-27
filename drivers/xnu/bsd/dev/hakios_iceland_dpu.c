@@ -45,6 +45,7 @@
 #include <kern/kalloc.h>
 #include <kern/thread.h>
 #include <mach/mach_types.h>
+#include "hakios_iceland_dpu_pcc.h"
 /* kit2 QUIET8 (osfmk/arm64/loader_return.c): icequiet (default 1; icequiet=0 on a line: loud) turns a family of lines off; 0x02 = the periodic statistics */
 extern uint32_t hakios_icequiet(uint32_t family);
 #define ICEQUIET_STATS  0x02u
@@ -160,6 +161,120 @@ struct dpu_ubwc_state {
 static struct dpu_ubwc_state *ub;       /* heap-allocated only when icedpu_ubwc=1 (zero static __DATA) */
 static void ubwc_setup(void);
 static void ubwc_restore_linear_regs(void);
+/* Wave 7.30 (icedpu_pcc=1 default ON, =0 off): SM8850P DPU 13.0 DSPP0..3 PCC hardware color/white-point matrix */
+#define CTL0_LAYER_ACTIVE       0x20130u
+#define CTL0_DSPP_FLUSH(n)      (0x2013cu + 4u * (n))
+#define CTL_FLUSH_DSPP_BIT      (1u << 29)
+#define DSPP_FLUSH_PCC_BIT      (1u << 4)
+#define PCC_EN_BIT              1u
+#define PCC_RED_R_OFF           0x10u
+#define PCC_GREEN_R_OFF         0x14u
+#define PCC_BLUE_R_OFF          0x18u
+#define PCC_RED_G_OFF           0x1cu
+#define PCC_GREEN_G_OFF         0x20u
+#define PCC_BLUE_G_OFF          0x24u
+#define PCC_RED_B_OFF           0x28u
+#define PCC_GREEN_B_OFF         0x2cu
+#define PCC_BLUE_B_OFF          0x30u
+static const uint32_t dspp_pcc_off[4] = { 0x107700u, 0x10f700u, 0x117700u, 0x11f700u };
+
+struct dpu_pcc_state {
+	bool enabled, active, boot_saved;
+	uint32_t lm_mask;
+	uint32_t boot_en[4];
+	uint32_t boot_w[4][3][3];
+	bool fn_set[16];
+	struct ice_pcc_mat fn_mat[16];
+	bool gamma_set;
+	struct ice_pcc_mat gamma_mat;
+	struct ice_pcc_mat user_wp;
+	int32_t wp_milli[3];
+	uint32_t updates, mat_calls, gamma_calls, rejected;
+};
+static struct dpu_pcc_state *pcc;       /* heap-allocated only when icedpu_pcc=1 (zero static __DATA) */
+static LCK_GRP_DECLARE(pcc_grp, "icedpu_pcc");
+static LCK_MTX_DECLARE(pcc_mtx, &pcc_grp);
+static void pcc_setup(void);
+static void pcc_restore_boot(bool alone);
+void hakios_iceland_dpu_pcc_set_matrix(const uint64_t raw9[9], uint32_t fn);
+void hakios_iceland_dpu_pcc_set_gamma(const uint32_t *words);
+/* Wave 7.33: SM8850P DPU 13.0 Live 60/90/120/144 Hz DFPS + 4-Layer Hardware Overlays */
+#define OV_MAX_LAYERS   3u
+#define OV_MAX_PIPES    5u
+#define OV_SLOTS        9u
+#define OV_SLOT_BYTES   (32u << 20)
+#define OV_IOVA         0xa0000000u     /* L2 slots 256..399 in 0x80000000..0xbfffffff (disjoint from slots/DPO/CUR/MON) */
+#define OV_L3           ((OV_SLOTS * OV_SLOT_BYTES) >> 21)  /* 144 L3 tables = 288 MiB */
+#define OV_STAGE0_OFF   (0x40u + 6u * 0x30u)                /* LM0..LM3 Stage 6 (6,7,8 step 0x30) */
+#define OV_LM_FLUSH     ((1u << 6) | (1u << 7) | (1u << 8) | (1u << 9))
+#define OV_VIG_MASK     0x000f0000u
+static const uint32_t ov_dma_base[OV_MAX_PIPES]  = { 0x0a1000u, 0x0aa000u, 0x0b3000u, 0x0bc000u, 0x0c5000u };
+static const uint32_t ov_dma_fetch[OV_MAX_PIPES] = { 1u << 1,   1u << 2,   1u << 3,   1u << 4,   1u << 5   };
+static const uint32_t ov_dma_flush[OV_MAX_PIPES] = { 1u << 12,  1u << 24,  1u << 25,  1u << 13,  1u << 14  };
+static const uint32_t ov_dma_sel[OV_MAX_PIPES]   = { 0x01u,     0x02u,     0x03u,     0x04u,     0x05u     };
+
+struct IcelandDpuOvReq {
+	uint32_t iova;
+	uint32_t stride;
+	uint32_t src_x, src_y;
+	uint32_t dst_x, dst_y;
+	uint32_t width, height;
+	uint8_t  opaque_rgb;
+	uint8_t  pad[3];
+};
+
+struct dpu_ov_state {
+	bool ready, active, saved;
+	uint32_t pipe_count, max_layers;
+	uint32_t active_layer_mask;
+	uint8_t  cur_opaque[OV_MAX_LAYERS];
+	uint32_t cur_sel[OV_MAX_LAYERS][2];
+	volatile uint32_t enabled;
+	uint32_t active_mask;
+	uint32_t clk_forced;
+	uint32_t retire_clk_mask;
+	uint32_t pending_flush;
+	uint32_t last_flush;
+	uint32_t cur_dst_x, cur_dst_y, cur_w, cur_h;
+	uint32_t saved_clk[OV_MAX_PIPES];
+	uint32_t saved_lm[4][OV_MAX_LAYERS][3];
+	uint32_t maps, stages, commits, disables;
+};
+static struct dpu_ov_state *ov;         /* heap-allocated when icedpu_ov=1 (zero static __DATA) */
+
+struct dpu_dfps_state {
+	vm_offset_t dsi;
+	bool owns_dsi;
+	bool valid;
+	uint32_t intf[2][12];
+	uint32_t intf_cfg[2], intf_pf[2], intf_data_hctl[2];
+	uint32_t dsi_reg[2][6];
+	uint32_t hactive, vactive;
+	uint32_t htotal120, vtotal120;
+	volatile uint32_t cur_hz;
+	uint32_t switches;
+};
+static struct dpu_dfps_state *dfps;     /* heap-allocated on init (zero static __DATA) */
+
+static void ov_setup(void);
+static void ov_stop(bool quiet);
+static void ov_release_retired_clks(void);
+static void dfps_init(void);
+static void dfps_restore(bool quiet);
+uint32_t iceland_dpu_dfps_hz(void);
+int iceland_dpu_dfps_set(uint32_t hz);
+void iceland_dpu_dfps_stat(char *out, uint32_t out_sz);
+bool iceland_dpu_ov_ready(void);
+uint32_t iceland_dpu_ov_max_layers(void);
+uint32_t iceland_dpu_ov_map(unsigned slot, const uint64_t *pages, unsigned count);
+bool iceland_dpu_ov_can_plan(const struct IcelandDpuOvReq *reqs, unsigned count);
+bool iceland_dpu_ov_stage_scene(const struct IcelandDpuOvReq *reqs, unsigned count);
+bool iceland_dpu_ov_disable(bool flush_now);
+bool iceland_dpu_ov_commit_only(void);
+int iceland_dpu_ov_enable_get(void);
+int iceland_dpu_ov_enable_set(int en);
+void iceland_dpu_ov_stat(char *out, uint32_t out_sz);
+
 /* DP10: DP-out's IOVA window (two 32 MiB halves: A the self-test pattern, B the second display), after the four slots */
 #define DPO_IOVA        (SLOT_BASE + SLOTS * SLOT_BYTES)
 #define DPO_HALF        (32u << 20)
@@ -193,6 +308,7 @@ static struct {
 	uint32_t dp_l3;                 /* DP10: DP-out's level-3 tables (DPO_L3 with icedp_out, else 0) */
 	uint32_t cur_l3, cur_idx;       /* S12-006: the cursor's two 2 MiB windows (2 with icedisp_hwcur, else 0); the first one's table number */
 	uint32_t mon_l3, mon_idx;       /* P123-88B: the monitor's four windows (MON_L3 with icedpo_direct=1, else 0); the first one's table number */
+	uint32_t ov_l3, ov_idx;         /* W733: 4-layer overlay 9x32MiB windows at OV_IOVA (OV_L3 with icedpu_ov=1) */
 	uint64_t black;                 /* P123-88B: a leaf for one black page of our own: what an empty place in the monitor's windows holds (0 without the word) */
 } d;
 
@@ -317,6 +433,7 @@ pipes_to_panel(bool wait)
 	if (ub != NULL && ub->active) {
 		ubwc_restore_linear_regs();
 	}
+	pcc_restore_boot(!wait);
 	for (unsigned p = 0; p < 4; p++) {
 		wr(d.mdss, rec0[p] + REC_ADDR, d.panel);
 	}
@@ -459,7 +576,12 @@ hakios_iceland_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint32_t heig
 		d.cur_l3 = hc ? 2 : 0;
 	}
 	d.mon_l3 = d.dp_l3 != 0 && mon_word() ? MON_L3 : 0;     /* P123-88B */
-	const uint32_t slot_l3 = SLOTS * (SLOT_BYTES >> 21), n = 3 + slot_l3 + d.dp_l3 + d.panel_l3 + d.cur_l3 + d.mon_l3 + (d.mon_l3 ? 1 : 0);
+	{
+		uint32_t ov_on = 1;
+		(void)PE_parse_boot_argn("icedpu_ov", &ov_on, sizeof(ov_on));
+		d.ov_l3 = ov_on != 0 ? OV_L3 : 0;
+	}
+	const uint32_t slot_l3 = SLOTS * (SLOT_BYTES >> 21), n = 3 + slot_l3 + d.dp_l3 + d.panel_l3 + d.cur_l3 + d.mon_l3 + d.ov_l3 + (d.mon_l3 ? 1 : 0);
 	if ((d.panel & 0xfff) || d.panel < 0xc0000000u ||
 	    kmem_alloc(kernel_map, &d.tables, (vm_size_t)n * 0x1000, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) !=
 	    KERN_SUCCESS) {
@@ -484,6 +606,10 @@ hakios_iceland_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint32_t heig
 	d.mon_idx = d.cur_idx + d.cur_l3;
 	for (uint32_t k = 0; k < d.mon_l3; k++) {
 		table(1)[((MON_IOVA >> 21) & 0x1ff) + k] = kvtophys(d.tables + (vm_offset_t)(d.mon_idx + k) * 0x1000) | 3;
+	}
+	d.ov_idx = d.mon_idx + d.mon_l3;
+	for (uint32_t k = 0; k < d.ov_l3; k++) {
+		table(1)[((OV_IOVA >> 21) & 0x1ff) + k] = kvtophys(d.tables + (vm_offset_t)(d.ov_idx + k) * 0x1000) | 3;
 	}
 	if (d.mon_l3) {
 		d.black = LEAF(kvtophys(d.tables + (vm_offset_t)(n - 1) * 0x1000));     /* (the last page, zero) */
@@ -551,6 +677,9 @@ hakios_iceland_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint32_t heig
 	l2_setup();                     /* CHK D2: icegop_latch2=1 */
 	ub_look();                      /* P123-88-0: the pipes are still as the boot chain left them */
 	ubwc_setup();                   /* Track B1: opt-in icedpu_ubwc=1 (saves linear VIG0..3 baseline) */
+	pcc_setup();                    /* Wave 7.30: SM8850P DPU 13.0 DSPP PCC (icedpu_pcc=1) */
+	ov_setup();                     /* Wave 7.33: SM8850P DPU 13.0 4-layer HW overlay engine */
+	dfps_init();                    /* Wave 7.33: SM8850P DPU 13.0 live 60/90/120/144 Hz DFPS */
 	return true;
 }
 
@@ -608,7 +737,16 @@ hakios_iceland_dpu_flip(uint32_t iova)
 	for (unsigned p = 0; p < 4; p++) {
 		wr(d.mdss, rec0[p] + REC_ADDR, iova);
 	}
-	ctl0_flush(d.flush_mask, false);
+	uint32_t fl_mask = d.flush_mask;
+	if (ov != NULL && ov->ready) {
+		ov_release_retired_clks();
+		if (ov->pending_flush != 0u) {
+			fl_mask |= ov->pending_flush;
+			ov->last_flush = ov->pending_flush;
+			ov->pending_flush = 0u;
+		}
+	}
+	ctl0_flush(fl_mask, false);
 	vrr_late();
 	return true;
 }
@@ -793,7 +931,7 @@ hakios_iceland_slp0_system_wake(uint64_t asleep_ms)
  * (dpu_hw_intf_get_vsync_info); INTF_1 at MDSS +0x18e000, INTF_2 at +0x18f000 (catalog/dpu_13_0_kaanapali.h:399-409).
  * Nothing is written. Never on QEMU (no DPU there: psci_smp_hvc).
  */
-#define INTF1_OFF       0x18e000u
+#define INTF1_OFF       0x18f000u       /* INTF_1 (DSI0) / INTF_2 (DSI1) on DPU 13.0 kaanapali */
 #define INTF_COUNT      2u
 #define INTF_STEP       0x1000u
 #define INTF_ENGINE     0x000u
@@ -1496,7 +1634,7 @@ void hakios_iceland_dpu_vblirq_off(bool quiet);         /* CH2 item 1, below */
 #define CUR_CTL(n)      (0x20000u + (n) * 0x1000u)
 
 static struct {
-	bool armed, shown;
+	bool armed, shown, hide_pending;
 	uint8_t lm[2];
 	uint32_t lw, mask, act, op[2], fetch, pipe;
 	uint32_t puts, waits;
@@ -1529,17 +1667,27 @@ cur_ready(bool wait)
 static void
 cur_off(bool quiet)
 {
-	if (!cur.armed || !cur.shown || !d.live) {
+	if (!cur.armed || (!cur.shown && !cur.hide_pending) || !d.live) {
 		return;
 	}
-	(void)cur_ready(!quiet);
-	for (unsigned h = 0; h < 2; h++) {
-		cur_stage(h, 0xc0c0);
+	if (cur.shown) {
+		(void)cur_ready(!quiet);
+		for (unsigned h = 0; h < 2; h++) {
+			cur_stage(h, 0xc0c0);
+		}
+		wr(d.mdss, CUR_CTL(0) + 0xfc, cur.fetch);
+		wr(d.mdss, CUR_CTL(0) + 0x12c, cur.pipe);
+		ctl0_flush(cur.mask, quiet);
+		cur.shown = false;
+		cur.hide_pending = !quiet;
 	}
-	wr(d.mdss, CUR_CTL(0) + 0xfc, cur.fetch);
-	wr(d.mdss, CUR_CTL(0) + 0x12c, cur.pipe);
-	ctl0_flush(cur.mask, quiet);
-	cur.shown = false;
+	/* Wave 7.30 (yzddmr6 #824): wait for cursor hide to latch in HW before reusing/replacing slot */
+	if (!quiet && cur.hide_pending) {
+		for (int i = 0; i < 40 && (rd(d.mdss, CTL0_FLUSH) & cur.mask); i++) {
+			delay(500);
+		}
+		cur.hide_pending = (rd(d.mdss, CTL0_FLUSH) & cur.mask) != 0;
+	}
 }
 
 /* read only; true: armed (the caller publishes two layers) */
@@ -1621,6 +1769,13 @@ hakios_iceland_dpu_cursor_put(uint32_t iova, uint32_t stride, uint32_t sx, uint3
 	    hakios_iceland_dpu_faulted()) {
 		return false;
 	}
+	if (cur.hide_pending) {
+		if (rd(d.mdss, CTL0_FLUSH) & cur.mask) {
+			cur.waits++;
+			return false;
+		}
+		cur.hide_pending = false;
+	}
 	if (!cur_ready(true)) {
 		cur.waits++;
 		return false;
@@ -1683,6 +1838,8 @@ hakios_iceland_dpu_cursor_hide(void)
 void
 hakios_iceland_dpu_stop(void)
 {
+	dfps_restore(false);                    /* W733: restore boot 120 Hz timings before stop */
+	ov_stop(false);                         /* W733: disable 4-layer overlays and restore LM stages */
 	vrr_home(false);                        /* P123-64: 120 Hz back first (nothing without icevrr) */
 	cur_off(false);                         /* S12-006: the cursor plane back (nothing unless armed and shown) */
 	hakios_iceland_dpu_vblirq_off(false);   /* CH2: icedpu_vblirq's enable as found (nothing without the word) */
@@ -1714,6 +1871,8 @@ hakios_iceland_dpu_panic_show(void)
 void
 hakios_iceland_dpu_quiesce(void)
 {
+	dfps_restore(true);                     /* W733: restore boot 120 Hz quietly */
+	ov_stop(true);                          /* W733: restore LM stages quietly */
 	vrr_home(true);                         /* P123-64: as hakios_iceland_dpu_stop */
 	cur_off(true);                          /* S12-006 */
 	hakios_iceland_dpu_vblirq_off(true);    /* CH2: as hakios_iceland_dpu_stop, quietly */
@@ -3942,7 +4101,8 @@ hakios_iceland_dpout_set_mode(uint32_t index)
 #define VRR_DSI_FLUSH   0x1e4u                          /* TIMING_FLUSH: the double buffer in force at the next frame */
 #define VRR_DSI_DB      0x1e8u                          /* TIMING_DB_MODE */
 #define VRR_FULL        (vrr_row[vrr.row].vt)           /* lines a frame at the full rate, as written last */
-#define VRR_REST_US     1000000u
+#define vrr_rest_us_DEF 3000000u
+static uint32_t vrr_rest_us = vrr_rest_us_DEF;
 #define VRR_WATCH_US    5000000u
 
 /* the hosts' timing words that go through the double buffer with TOTAL: ACTIVE_H, ACTIVE_V, HSYNC, VSYNC_HPOS, VSYNC_VPOS, compression */
@@ -4266,8 +4426,8 @@ vrr_rest(bool *sharp)
 	bool done = false;
 
 	absolutetime_to_nanoseconds(mach_absolute_time() - busy, &ns);
-	if (ns / 1000 < VRR_REST_US) {
-		return VRR_REST_US - (uint32_t)(ns / 1000);
+	if (ns / 1000 < vrr_rest_us) {
+		return vrr_rest_us - (uint32_t)(ns / 1000);
 	}
 	if (!d.live || vrr.dark || (dpo != NULL && dpo->hw)) {
 		return VRR_WATCH_US;
@@ -4292,7 +4452,7 @@ vrr_rest(bool *sharp)
 		return vrr_us(VRR_FULL + vrr.vt);
 	}
 	if (vrr.busy != busy) {
-		return VRR_REST_US;
+		return vrr_rest_us;
 	}
 	if (vrr.sharp) {                                /* woken too late for the few lines: earlier next time; not again and again */
 		vrr.missed++;
@@ -4389,7 +4549,7 @@ vrr_check(const char **why, bool *sharp)
 				vrr.fails = 0;
 			}
 		}
-		return vrr.slow || vrr.hz == 0 ? VRR_WATCH_US : VRR_REST_US;
+		return vrr.slow || vrr.hz == 0 ? VRR_WATCH_US : vrr_rest_us;
 	}
 	return vrr_failed(sharp);
 }
@@ -4812,6 +4972,14 @@ vrr_home(bool quiet)
 static void
 vrr_start(void)
 {
+	{
+		uint32_t rms = 3000u;
+		if (PE_parse_boot_argn("icevrr_rest_ms", &rms, sizeof(rms))) {
+			if (rms < 500u) rms = 500u;
+			if (rms > 10000u) rms = 10000u;
+		}
+		vrr_rest_us = rms * 1000u;
+	}
 	uint32_t w = 0, p = 0;
 
 	(void)PE_parse_boot_argn("icevrr", &w, sizeof(w));
@@ -4890,6 +5058,9 @@ hakios_iceland_dpu_panel_start(void)
 uint32_t
 hakios_iceland_dpu_panel_hz(void)
 {
+	if (dfps != NULL && dfps->valid && dfps->switches > 0) {
+		return __atomic_load_n(&dfps->cur_hz, __ATOMIC_ACQUIRE);
+	}
 	return vrr.told;
 }
 
@@ -5060,4 +5231,1088 @@ sysctl_icedpu_ubwc SYSCTL_HANDLER_ARGS
 
 SYSCTL_PROC(_kern, OID_AUTO, icedpu_ubwc, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_icedpu_ubwc, "A",
     "OPD2513 DPU 13.0 UBWC 6.0 direct scanout status (icedpu_ubwc=1)");
+
+/* ---- Wave 7.30: SM8850P DPU 13.0 DSPP0..3 Hardware PCC (icedpu_pcc=1 default ON, =0 off) ---- */
+static void
+pcc_write_dspp(unsigned n, uint32_t en, const uint32_t w[3][3])
+{
+	const uint32_t base = dspp_pcc_off[n];
+
+	if ((en & PCC_EN_BIT) == 0u) {
+		wr(d.mdss, base, 0u);
+		return;
+	}
+	wr(d.mdss, base + 0x04u, 0u);   /* PCC_RED_C */
+	wr(d.mdss, base + 0x08u, 0u);   /* PCC_GREEN_C */
+	wr(d.mdss, base + 0x0cu, 0u);   /* PCC_BLUE_C */
+	wr(d.mdss, base + PCC_RED_R_OFF, w[0][0]);
+	wr(d.mdss, base + PCC_GREEN_R_OFF, w[1][0]);
+	wr(d.mdss, base + PCC_BLUE_R_OFF, w[2][0]);
+	wr(d.mdss, base + PCC_RED_G_OFF, w[0][1]);
+	wr(d.mdss, base + PCC_GREEN_G_OFF, w[1][1]);
+	wr(d.mdss, base + PCC_BLUE_G_OFF, w[2][1]);
+	wr(d.mdss, base + PCC_RED_B_OFF, w[0][2]);
+	wr(d.mdss, base + PCC_GREEN_B_OFF, w[1][2]);
+	wr(d.mdss, base + PCC_BLUE_B_OFF, w[2][2]);
+	wr(d.mdss, base, en);
+}
+
+static void
+pcc_flush_dspps(uint32_t lm_mask, bool alone)
+{
+	for (unsigned n = 0; n < 4; n++) {
+		if (lm_mask & (1u << n)) {
+			wr(d.mdss, CTL0_DSPP_FLUSH(n), DSPP_FLUSH_PCC_BIT);
+		}
+	}
+	ctl0_flush(CTL_FLUSH_DSPP_BIT | (1u << 17), alone);
+}
+
+static void
+pcc_restore_boot(bool alone)
+{
+	if (pcc == NULL || !pcc->boot_saved || !pcc->active || d.mdss == 0) {
+		return;
+	}
+	for (unsigned n = 0; n < 4; n++) {
+		if (pcc->lm_mask & (1u << n)) {
+			pcc_write_dspp(n, pcc->boot_en[n], pcc->boot_w[n]);
+		}
+	}
+	pcc_flush_dspps(pcc->lm_mask, alone);
+	pcc->active = false;
+}
+
+static void
+pcc_apply_locked(void)
+{
+	if (pcc == NULL || !pcc->enabled || !d.live || d.mdss == 0) {
+		return;
+	}
+	struct ice_pcc_mat comp = ice_pcc_identity();
+	bool any = false;
+
+	for (unsigned fn = 0; fn < 16; fn++) {
+		if (pcc->fn_set[fn] && !ice_pcc_is_identity(&pcc->fn_mat[fn])) {
+			struct ice_pcc_mat enc = ice_pcc_encode(&pcc->fn_mat[fn]);
+			comp = ice_pcc_mul(&enc, &comp);
+			any = true;
+		}
+	}
+	if (pcc->gamma_set && !ice_pcc_is_identity(&pcc->gamma_mat)) {
+		struct ice_pcc_mat enc = ice_pcc_encode(&pcc->gamma_mat);
+		comp = ice_pcc_mul(&enc, &comp);
+		any = true;
+	}
+	if (!ice_pcc_is_identity(&pcc->user_wp)) {
+		struct ice_pcc_mat enc = ice_pcc_encode(&pcc->user_wp);
+		comp = ice_pcc_mul(&enc, &comp);
+		any = true;
+	}
+
+	if (!any || ice_pcc_is_identity(&comp)) {
+		pcc_restore_boot(false);
+		pcc->updates++;
+		return;
+	}
+
+	struct ice_pcc_words words = ice_pcc_to_words(&comp, true);
+	hakios_iceland_dpu_awake();
+	for (unsigned n = 0; n < 4; n++) {
+		if (pcc->lm_mask & (1u << n)) {
+			pcc_write_dspp(n, PCC_EN_BIT, words.w);
+		}
+	}
+	pcc_flush_dspps(pcc->lm_mask, false);
+	pcc->active = true;
+	pcc->updates++;
+}
+
+static void
+pcc_setup(void)
+{
+	uint32_t en = 0u; /* opt-in: default OFF preserves UEFI neutral colors (fixes Wave 7.30 blue hue) */
+
+	(void)PE_parse_boot_argn("icedpu_pcc", &en, sizeof(en));
+	if (en == 0u || !d.live || d.mdss == 0) {
+		return;
+	}
+	struct dpu_pcc_state *st = (struct dpu_pcc_state *)kalloc_data(sizeof(*st), Z_WAITOK | Z_ZERO);
+	if (st == NULL) {
+		return;
+	}
+	uint32_t lm = rd(d.mdss, CTL0_LAYER_ACTIVE) & 0xfu;
+	if (lm == 0u) {
+		lm = 0xfu;
+	}
+	st->lm_mask = lm;
+	st->user_wp = ice_pcc_identity();
+	st->gamma_mat = ice_pcc_identity();
+	st->wp_milli[0] = 1000;
+	st->wp_milli[1] = 1000;
+	st->wp_milli[2] = 1000;
+	for (unsigned n = 0; n < 4; n++) {
+		if (!(lm & (1u << n))) {
+			continue;
+		}
+		const uint32_t base = dspp_pcc_off[n];
+		st->boot_en[n] = rd(d.mdss, base);
+		st->boot_w[n][0][0] = rd(d.mdss, base + PCC_RED_R_OFF);
+		st->boot_w[n][1][0] = rd(d.mdss, base + PCC_GREEN_R_OFF);
+		st->boot_w[n][2][0] = rd(d.mdss, base + PCC_BLUE_R_OFF);
+		st->boot_w[n][0][1] = rd(d.mdss, base + PCC_RED_G_OFF);
+		st->boot_w[n][1][1] = rd(d.mdss, base + PCC_GREEN_G_OFF);
+		st->boot_w[n][2][1] = rd(d.mdss, base + PCC_BLUE_G_OFF);
+		st->boot_w[n][0][2] = rd(d.mdss, base + PCC_RED_B_OFF);
+		st->boot_w[n][1][2] = rd(d.mdss, base + PCC_GREEN_B_OFF);
+		st->boot_w[n][2][2] = rd(d.mdss, base + PCC_BLUE_B_OFF);
+	}
+	st->boot_saved = true;
+	st->enabled = true;
+	lck_mtx_lock(&pcc_mtx);
+	pcc = st;
+	lck_mtx_unlock(&pcc_mtx);
+	printf("icedpu: pcc: SM8850P DPU 13.0 DSPP PCC ready (icedpu_pcc=1, lm_mask=%#x, boot_en=%x/%x/%x/%x)\n",
+	    lm, st->boot_en[0], st->boot_en[1], st->boot_en[2], st->boot_en[3]);
+}
+
+void
+hakios_iceland_dpu_pcc_set_matrix(const uint64_t raw9[9], uint32_t fn)
+{
+	struct ice_pcc_mat m;
+
+	if (raw9 == NULL || fn >= 16u) {
+		return;
+	}
+	lck_mtx_lock(&pcc_mtx);
+	if (pcc == NULL || !pcc->enabled) {
+		lck_mtx_unlock(&pcc_mtx);
+		return;
+	}
+	pcc->mat_calls++;
+	if (!ice_pcc_decode_s3132(raw9, &m)) {
+		pcc->rejected++;
+		lck_mtx_unlock(&pcc_mtx);
+		return;
+	}
+	if (pcc->mat_calls <= 6u) {
+		printf("icedpu: pcc: matrix call #%u fn=%u diag=[%d,%d,%d] off=[%d,%d,%d]\n",
+		    pcc->mat_calls, fn,
+		    (int)(((int64_t)m.m[0][0] * 1000) >> 16), (int)(((int64_t)m.m[1][1] * 1000) >> 16),
+		    (int)(((int64_t)m.m[2][2] * 1000) >> 16), (int)(((int64_t)m.m[0][1] * 1000) >> 16),
+		    (int)(((int64_t)m.m[0][2] * 1000) >> 16), (int)(((int64_t)m.m[1][2] * 1000) >> 16));
+	}
+	if (fn != 9u) {
+		lck_mtx_unlock(&pcc_mtx);
+		return;
+	}
+	pcc->fn_mat[fn] = m;
+	pcc->fn_set[fn] = !ice_pcc_is_identity(&m);
+	pcc_apply_locked();
+	lck_mtx_unlock(&pcc_mtx);
+}
+
+void
+hakios_iceland_dpu_pcc_set_gamma(const uint32_t *words)
+{
+	struct ice_pcc_mat m;
+
+	if (words == NULL) {
+		return;
+	}
+	lck_mtx_lock(&pcc_mtx);
+	if (pcc == NULL || !pcc->enabled) {
+		lck_mtx_unlock(&pcc_mtx);
+		return;
+	}
+	pcc->gamma_calls++;
+	if (!ice_pcc_fit_gamma_table(words, &m)) {
+		pcc->rejected++;
+		lck_mtx_unlock(&pcc_mtx);
+		return;
+	}
+	pcc->gamma_mat = m;
+	pcc->gamma_set = !ice_pcc_is_identity(&m);
+	pcc_apply_locked();
+	lck_mtx_unlock(&pcc_mtx);
+}
+
+static bool
+pcc_parse_triple(const char *str, int32_t out[3])
+{
+	const char *q = str;
+
+	for (unsigned c = 0; c < 3; c++) {
+		while (*q == ' ' || *q == '\t') {
+			q++;
+		}
+		if (*q < '0' || *q > '9') {
+			return false;
+		}
+		int32_t v = 0;
+		while (*q >= '0' && *q <= '9') {
+			v = v * 10 + (*q - '0');
+			if (v > 2000) {
+				v = 2000;
+			}
+			q++;
+		}
+		if (v < 200) {
+			v = 200;
+		}
+		if (v > 1500) {
+			v = 1500;
+		}
+		out[c] = v;
+		if (c < 2) {
+			while (*q == ' ' || *q == '\t') {
+				q++;
+			}
+			if (*q != ',' && *q != ':') {
+				return false;
+			}
+			q++;
+		}
+	}
+	return true;
+}
+
+static int
+sysctl_icedpu_pcc SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char buf[160];
+	int n, err;
+
+	lck_mtx_lock(&pcc_mtx);
+	if (pcc == NULL) {
+		n = scnprintf(buf, sizeof(buf), "en=0 mask=0x0 wp=1000,1000,1000 act=0 upd=0 mat=0 gam=0 rej=0");
+	} else {
+		n = scnprintf(buf, sizeof(buf), "en=%u mask=%#x wp=%d,%d,%d act=%u upd=%u mat=%u gam=%u rej=%u",
+		    (unsigned)pcc->enabled, pcc->lm_mask, pcc->wp_milli[0], pcc->wp_milli[1], pcc->wp_milli[2],
+		    (unsigned)pcc->active, pcc->updates, pcc->mat_calls, pcc->gamma_calls, pcc->rejected);
+	}
+	lck_mtx_unlock(&pcc_mtx);
+
+	err = SYSCTL_OUT(req, buf, (size_t)n + 1);
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	char inbuf[64];
+	size_t inlen = req->newlen;
+	if (inlen == 0 || inlen >= sizeof(inbuf)) {
+		return EINVAL;
+	}
+	err = SYSCTL_IN(req, inbuf, inlen);
+	if (err != 0) {
+		return err;
+	}
+	inbuf[inlen] = '\0';
+	int32_t rgb[3];
+	if (!pcc_parse_triple(inbuf, rgb)) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&pcc_mtx);
+	if (pcc != NULL && pcc->enabled) {
+		pcc->wp_milli[0] = rgb[0];
+		pcc->wp_milli[1] = rgb[1];
+		pcc->wp_milli[2] = rgb[2];
+		pcc->user_wp = ice_pcc_diag(ice_pcc_from_milli(rgb[0]), ice_pcc_from_milli(rgb[1]), ice_pcc_from_milli(rgb[2]));
+		pcc_apply_locked();
+	}
+	lck_mtx_unlock(&pcc_mtx);
+	return 0;
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, icedpu_pcc, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_icedpu_pcc, "A",
+    "SM8850P DPU 13.0 DSPP hardware PCC status / live RGB milligains (e.g. 1000,978,973)");
+
+/* ============================================================================
+ * Wave 7.33: SM8850P DPU 13.0 Live 60/90/120/144 Hz DFPS + 4-Layer HW Overlays
+ * ============================================================================ */
+
+static const uint32_t dfps_iregs[12] = {
+	0x08u, 0x0cu, 0x14u, 0x1cu, 0x24u, 0x2cu,
+	0x34u, 0x3cu, 0x40u, 0x44u, 0x48u, 0x4cu
+};
+static const uint32_t dfps_dregs[6] = {
+	0x024u, 0x028u, 0x02cu, 0x030u, 0x038u, 0x1e8u
+};
+
+static bool
+dfps_ensure_map(void)
+{
+	if (dfps != NULL && dfps->valid) {
+		return true;
+	}
+	if (!d.live || d.mdss == 0) {
+		return false;
+	}
+	if (dfps == NULL) {
+		vm_offset_t va = 0;
+		if (kmem_alloc(kernel_map, &va, sizeof(*dfps), KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+		    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+			return false;
+		}
+		dfps = (struct dpu_dfps_state *)va;
+	}
+	if (dfps->dsi == 0) {
+		if (vrr.dsi != 0) {
+			dfps->dsi = vrr.dsi;
+			dfps->owns_dsi = false;
+		} else {
+			dfps->dsi = ml_io_map_unmappable((vm_offset_t)VRR_DSI_PA, VRR_DSI_STEP + 0x1000, VM_WIMG_IO);
+			if (dfps->dsi == 0) {
+				return false;
+			}
+			dfps->owns_dsi = true;
+		}
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		const uint32_t io = VRR_INTF(i);
+		const vm_offset_t dv = dfps->dsi + i * VRR_DSI_STEP;
+		dfps->intf_cfg[i] = rd(d.mdss, io + 0x04u);
+		dfps->intf_pf[i] = rd(d.mdss, io + 0x170u);
+		dfps->intf_data_hctl[i] = rd(d.mdss, io + 0x064u);
+		for (unsigned r = 0; r < 12; r++) {
+			dfps->intf[i][r] = rd(d.mdss, io + dfps_iregs[r]);
+		}
+		for (unsigned r = 0; r < 6; r++) {
+			dfps->dsi_reg[i][r] = rd(dv, dfps_dregs[r]);
+		}
+	}
+	const uint32_t h0 = dfps->dsi_reg[0][0];
+	const uint32_t v0 = dfps->dsi_reg[0][1];
+	dfps->hactive = (h0 >> 16) - (h0 & 0xffffu);
+	dfps->vactive = (v0 >> 16) - (v0 & 0xffffu);
+	dfps->htotal120 = dfps->intf[0][0] >> 16;
+	dfps->vtotal120 = dfps->htotal120 ? (dfps->intf[0][1] / dfps->htotal120) : 0u;
+	uint32_t init_hz = vrr.told != 0 ? vrr.told : 120u;
+	__atomic_store_n(&dfps->cur_hz, init_hz, __ATOMIC_RELEASE);
+	dfps->valid = (dfps->hactive >= 400u && dfps->hactive <= 2000u && dfps->vactive == 2400u);
+	if (dfps->valid) {
+		printf("icedpu: dfps ready: %ux%u boot %u Hz (ht=%u vt=%u, live 60/90/120/144 Hz)\n",
+		    dfps->hactive, dfps->vactive, init_hz, dfps->htotal120, dfps->vtotal120);
+	}
+	return dfps->valid;
+}
+
+static void
+dfps_init(void)
+{
+	(void)dfps_ensure_map();
+}
+
+static void
+dfps_write_timing(uint32_t hact, uint32_t hpw, uint32_t hbp, uint32_t hfp,
+    uint32_t vact, uint32_t vpw, uint32_t vbp, uint32_t vfp,
+    uint32_t data_hctl, bool restore_raw)
+{
+	const boolean_t irq = vrr_enter();
+	/* Wait up to ~16 ms for safe active scanline window 200..1800 */
+	for (unsigned i = 0; i < 1600; i++) {
+		const uint32_t ln = vb_rd(d.mdss, VRR_INTF(0) + INTF_LINES);
+		if (ln >= 200u && ln <= 1800u) {
+			break;
+		}
+		delay(10);
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		vrr_wr(dfps->dsi + i * VRR_DSI_STEP, VRR_DSI_DB, 1u);
+	}
+	if (restore_raw && dfps->valid) {
+		for (unsigned i = 0; i < 2; i++) {
+			const uint32_t io = VRR_INTF(i);
+			const vm_offset_t dv = dfps->dsi + i * VRR_DSI_STEP;
+			for (unsigned r = 0; r < 12; r++) {
+				vrr_wr(d.mdss, io + dfps_iregs[r], dfps->intf[i][r]);
+			}
+			vrr_wr(d.mdss, io + 0x064u, dfps->intf_data_hctl[i]);
+			vrr_wr(d.mdss, io + 0x170u, dfps->intf_pf[i]);
+			vrr_wr(d.mdss, io + 0x04u, dfps->intf_cfg[i]);
+			for (unsigned r = 0; r < 5; r++) {
+				vrr_wr(dv, dfps_dregs[r], dfps->dsi_reg[i][r]);
+			}
+		}
+	} else {
+		const uint32_t hStart = hpw + hbp, hEnd = hStart + hact, hTotal = hEnd + hfp;
+		const uint32_t vStart = vpw + vbp, vEnd = vStart + vact, vTotal = vEnd + vfp;
+		const uint32_t iHsync   = (hTotal << 16) | hpw;
+		const uint32_t iVperiod = vTotal * hTotal;
+		const uint32_t iVpulse  = vpw * hTotal;
+		const uint32_t iDvStart = vStart * hTotal;
+		const uint32_t iDvEnd   = (vEnd * hTotal) - 1u;
+		const uint32_t iDhctl   = ((hEnd - 1u) << 16) | hStart;
+		const uint32_t pfStart  = iVperiod - (hTotal - 1u);
+		const uint32_t dActH  = (hEnd << 16) | hStart;
+		const uint32_t dActV  = (vEnd << 16) | vStart;
+		const uint32_t dTotal = ((vTotal - 1u) << 16) | (hTotal - 1u);
+		const uint32_t dHsync = (hpw << 16);
+		const uint32_t dVsync = (vpw << 16);
+		for (unsigned i = 0; i < 2; i++) {
+			const uint32_t io = VRR_INTF(i);
+			const vm_offset_t dv = dfps->dsi + i * VRR_DSI_STEP;
+			vrr_wr(d.mdss, io + 0x08u, iHsync);
+			vrr_wr(d.mdss, io + 0x0cu, iVperiod);
+			vrr_wr(d.mdss, io + 0x14u, iVpulse);
+			vrr_wr(d.mdss, io + 0x1cu, iDvStart);
+			vrr_wr(d.mdss, io + 0x24u, iDvEnd);
+			if (dfps->intf[0][5] != 0) vrr_wr(d.mdss, io + 0x2cu, iDvStart);
+			if (dfps->intf[0][6] != 0) vrr_wr(d.mdss, io + 0x34u, iDvEnd);
+			vrr_wr(d.mdss, io + 0x3cu, iDhctl);
+			if (dfps->intf[0][8] != 0) vrr_wr(d.mdss, io + 0x40u, iDhctl);
+			if (dfps->intf_data_hctl[i] != 0) vrr_wr(d.mdss, io + 0x064u, data_hctl);
+			vrr_wr(d.mdss, io + 0x170u, pfStart);
+			vrr_wr(d.mdss, io + 0x04u, dfps->intf_cfg[i]);
+			vrr_wr(dv, 0x024u, dActH);
+			vrr_wr(dv, 0x028u, dActV);
+			vrr_wr(dv, 0x02cu, dTotal);
+			vrr_wr(dv, 0x030u, dHsync);
+			vrr_wr(dv, 0x038u, dVsync);
+		}
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		vrr_wr(dfps->dsi + i * VRR_DSI_STEP, VRR_DSI_FLUSH, 1u);
+		vrr_wr(dfps->dsi + i * VRR_DSI_STEP, VRR_DSI_DB, 0u);
+	}
+	const uint32_t cur_fl = vb_rd(d.mdss, CTL0_FLUSH);
+	vrr_wr(d.mdss, CTL0_INTF_FLUSH, VRR_INTF_BITS);
+	vrr_wr(d.mdss, CTL0_FLUSH, cur_fl | d.flush_mask | CTL_FLUSH_INTF);
+	vrr_leave(irq);
+}
+
+uint32_t
+iceland_dpu_dfps_hz(void)
+{
+	if (dfps != NULL && dfps->valid) {
+		return __atomic_load_n(&dfps->cur_hz, __ATOMIC_ACQUIRE);
+	}
+	return vrr.told != 0 ? vrr.told : 120u;
+}
+
+int
+iceland_dpu_dfps_set(uint32_t hz)
+{
+	if (!dfps_ensure_map()) {
+		return -1;
+	}
+	hz &= 0xfffu;
+	if (hz == 0u) {
+		return 0;
+	}
+	if (hz != 60u && hz != 90u && hz != 120u && hz != 144u) {
+		return -2;
+	}
+	if (hz == __atomic_load_n(&dfps->cur_hz, __ATOMIC_ACQUIRE)) {
+		return 0;
+	}
+	const uint32_t hact = dfps->hactive;
+	const uint32_t vact = dfps->vactive;
+	/* Pause automatic VRR rest when user selects a manual 60/90/144 DFPS rate */
+	if (vrr.ok) {
+		const boolean_t s = vrr_enter();
+		vrr.rest = false;
+		vrr.slow = false;
+		vrr_leave(s);
+	}
+	/* Factory OPD2513 XN251_P_D_A0024 DFPS timings (all share ~226.8 MHz DSI clock) */
+	if (hz == 120u) {
+		dfps_write_timing(hact, 32u, 52u, 50u, vact, 2u, 272u, 26u, 0x016e0054u, true);
+	} else if (hz == 144u) {
+		dfps_write_timing(hact, 16u, 20u, 32u, vact, 2u, 52u, 26u, 0x013e0024u, false);
+	} else if (hz == 90u) {
+		dfps_write_timing(hact, 80u, 160u, 210u, vact, 2u, 52u, 26u, 0x020a00f0u, false);
+	} else {
+		dfps_write_timing(hact, 32u, 52u, 50u, vact, 2u, 272u, 2726u, 0x016e0054u, false);
+	}
+	__atomic_store_n(&dfps->cur_hz, hz, __ATOMIC_RELEASE);
+	dfps->switches++;
+	printf("icedpu: dfps=%u Hz (switches=%u)\n", hz, dfps->switches);
+	return 0;
+}
+
+void
+iceland_dpu_dfps_stat(char *out, uint32_t out_sz)
+{
+	if (!out || out_sz == 0) {
+		return;
+	}
+	if (!dfps_ensure_map()) {
+		snprintf(out, out_sz, "dfps=0");
+		return;
+	}
+	const uint32_t i0 = VRR_INTF(0), i1 = VRR_INTF(1);
+	const uint32_t f0 = rd(d.mdss, i0 + INTF_FRAMES);
+	const uint32_t f1_0 = rd(d.mdss, i1 + INTF_FRAMES);
+	delay(50000);
+	const uint32_t f1 = rd(d.mdss, i0 + INTF_FRAMES);
+	const uint32_t f1_1 = rd(d.mdss, i1 + INTF_FRAMES);
+	const uint32_t h0 = rd(d.mdss, i0 + 0x08u), vp0 = rd(d.mdss, i0 + 0x0cu);
+	const uint32_t htot = h0 >> 16, vtot = htot ? vp0 / htot : 0u;
+	snprintf(out, out_sz, "c=%u f50=%u/%u hv=%ux%u sw=%u",
+	    __atomic_load_n(&dfps->cur_hz, __ATOMIC_ACQUIRE),
+	    f1 - f0, f1_1 - f1_0, htot, vtot, dfps->switches);
+}
+
+static void
+dfps_restore(bool quiet)
+{
+	if (dfps == NULL || !dfps->valid || !d.live) {
+		return;
+	}
+	if (__atomic_load_n(&dfps->cur_hz, __ATOMIC_ACQUIRE) != 120u) {
+		if (quiet) {
+			for (unsigned i = 0; i < 2; i++) {
+				vrr_wr(dfps->dsi + i * VRR_DSI_STEP, VRR_DSI_DB, 1u);
+				const uint32_t io = VRR_INTF(i);
+				const vm_offset_t dv = dfps->dsi + i * VRR_DSI_STEP;
+				for (unsigned r = 0; r < 12; r++) vrr_wr(d.mdss, io + dfps_iregs[r], dfps->intf[i][r]);
+				vrr_wr(d.mdss, io + 0x064u, dfps->intf_data_hctl[i]);
+				vrr_wr(d.mdss, io + 0x170u, dfps->intf_pf[i]);
+				vrr_wr(d.mdss, io + 0x04u, dfps->intf_cfg[i]);
+				for (unsigned r = 0; r < 5; r++) vrr_wr(dv, dfps_dregs[r], dfps->dsi_reg[i][r]);
+				vrr_wr(dv, VRR_DSI_FLUSH, 1u);
+				vrr_wr(dv, VRR_DSI_DB, 0u);
+			}
+			vrr_wr(d.mdss, CTL0_INTF_FLUSH, VRR_INTF_BITS);
+			vrr_wr(d.mdss, CTL0_FLUSH, vb_rd(d.mdss, CTL0_FLUSH) | d.flush_mask | CTL_FLUSH_INTF);
+		} else {
+			dfps_write_timing(dfps->hactive, 32u, 52u, 50u, dfps->vactive, 2u, 272u, 26u, 0x016e0054u, true);
+		}
+		__atomic_store_n(&dfps->cur_hz, 120u, __ATOMIC_RELEASE);
+	}
+}
+
+SYSCTL_DECL(_hw_iceland);
+
+static int
+sysctl_ice_dpu_dfps_hz SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	uint32_t val = iceland_dpu_dfps_hz();
+	int error = sysctl_handle_int(oidp, &val, 0, req);
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	int rc = iceland_dpu_dfps_set(val);
+	return rc == 0 ? 0 : EINVAL;
+}
+SYSCTL_PROC(_hw_iceland, OID_AUTO, dpu_dfps_hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY,
+    0, 0, sysctl_ice_dpu_dfps_hz, "IU", "SM8850P DPU live DFPS refresh rate (60/90/120/144 Hz)");
+
+/* ---- SM8850P DPU 13.0 Dynamic-Pooled 4-Layer Hardware Overlays (DMA1..DMA5 + LM0..LM3 Stages 6..8) ---- */
+
+struct ov_slice {
+	uint8_t pipe;
+	uint32_t sz, src_xy, dst_xy;
+};
+
+struct ov_scene_plan {
+	struct ov_slice sl[OV_MAX_LAYERS][4];
+	uint32_t sel[OV_MAX_LAYERS][2];
+	uint8_t  opaque[OV_MAX_LAYERS];
+	uint32_t active_layer_mask;
+	uint32_t pipe_mask;
+	uint32_t fetch_bits;
+	uint32_t dma_flush;
+	uint32_t top_x, top_y, top_w, top_h;
+};
+
+static bool
+ov_ensure_clk(unsigned p)
+{
+	if (ov == NULL || p >= ov->pipe_count || p >= OV_MAX_PIPES) {
+		return false;
+	}
+	if ((ov->clk_forced & (1u << p)) != 0u) {
+		return true;
+	}
+	const uint32_t c = rd(d.mdss, ov_dma_base[p]);
+	if (c == 0xffffffffu) {
+		return false;
+	}
+	ov->saved_clk[p] = c;
+	if ((c & 1u) == 0u) {
+		wr(d.mdss, ov_dma_base[p], c | 1u);
+		ov->clk_forced |= (1u << p);
+	}
+	return true;
+}
+
+static void
+ov_release_retired_clks(void)
+{
+	if (ov == NULL || ov->retire_clk_mask == 0u || !d.live) {
+		return;
+	}
+	if ((rd(d.mdss, CTL0_FLUSH) & (ov->last_flush | OV_LM_FLUSH)) != 0u) {
+		return;
+	}
+	const uint32_t drop = ov->retire_clk_mask & ~ov->active_mask;
+	for (unsigned p = 0; p < OV_MAX_PIPES; p++) {
+		if ((drop & (1u << p)) != 0u && (ov->clk_forced & (1u << p)) != 0u) {
+			wr(d.mdss, ov_dma_base[p], ov->saved_clk[p]);
+			ov->clk_forced &= ~(1u << p);
+		}
+	}
+	ov->retire_clk_mask &= ~drop;
+}
+
+static void
+ov_save_stages_once(void)
+{
+	if (ov == NULL || ov->saved) {
+		return;
+	}
+	for (unsigned i = 0; i < 4; i++) {
+		for (unsigned e = 0; e < OV_MAX_LAYERS; e++) {
+			const uint32_t st = 0x104000u + i * 0x8000u + OV_STAGE0_OFF + e * 0x30u;
+			for (unsigned k = 0; k < 3; k++) {
+				ov->saved_lm[i][e][k] = rd(d.mdss, st + k * 4u);
+			}
+		}
+	}
+	ov->saved = true;
+}
+
+static void
+ov_setup(void)
+{
+	if (!d.live || d.ov_l3 == 0 || d.mdss == 0) {
+		return;
+	}
+	/* Verify 4x LM topology (848 px each = 3392x2400) before arming overlays */
+	for (unsigned i = 0; i < 4; i++) {
+		const uint32_t sz = rd(d.mdss, 0x104000u + i * 0x8000u + 0x04u);
+		if ((sz & 0xffffu) != 848u || (sz >> 16) != 2400u) {
+			printf("icedpu: ov skipped: LM%u size %#x != 2400x848\n", i, sz);
+			return;
+		}
+	}
+	vm_offset_t va = 0;
+	if (kmem_alloc(kernel_map, &va, sizeof(*ov), KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		return;
+	}
+	ov = (struct dpu_ov_state *)va;
+	for (unsigned e = 0; e < OV_MAX_LAYERS; e++) {
+		ov->cur_sel[e][0] = 0xc0c0u;
+		ov->cur_sel[e][1] = 0xc0c0u;
+	}
+	/* Check whether DMA5 (INT2 GDSC) is readable */
+	const uint32_t dma5_clk = rd(d.mdss, ov_dma_base[4]);
+	ov->pipe_count = (dma5_clk != 0xffffffffu && dma5_clk != 0xdeadbeefu) ? 5u : 4u;
+	ov->max_layers = 4u;
+	__atomic_store_n(&ov->enabled, 1u, __ATOMIC_RELEASE);
+	ov_save_stages_once();
+	ov->ready = true;
+	printf("icedpu: 4-layer HW overlay engine ready: %u DMA pipes (DMA1..DMA%u), 9x32MiB @ %#x\n",
+	    ov->pipe_count, ov->pipe_count, OV_IOVA);
+}
+
+static bool
+ov_plan_scene(const struct IcelandDpuOvReq *reqs, unsigned count, bool require_iova, struct ov_scene_plan *plan)
+{
+	bzero(plan, sizeof(*plan));
+	for (unsigned e = 0; e < OV_MAX_LAYERS; e++) {
+		plan->sel[e][0] = 0xc0c0u;
+		plan->sel[e][1] = 0xc0c0u;
+		for (unsigned lm = 0; lm < 4; lm++) {
+			plan->sl[e][lm].pipe = 0xffu;
+		}
+	}
+	if (ov == NULL || !ov->ready || count > OV_MAX_LAYERS || (count > 0 && reqs == NULL)) {
+		return false;
+	}
+	/* Reserve DMA4/DMA5 if legacy hardware cursor is armed */
+	const unsigned max_p = cur.armed ? 3u : (ov->pipe_count <= OV_MAX_PIPES ? ov->pipe_count : OV_MAX_PIPES);
+	uint8_t lm_hit[OV_MAX_LAYERS][4];
+	bzero(lm_hit, sizeof(lm_hit));
+	uint32_t used_pipes = 0u;
+
+	for (unsigned e = 0; e < count; e++) {
+		const struct IcelandDpuOvReq *r = &reqs[e];
+		if (r->width == 0 && r->height == 0) {
+			continue;
+		}
+		if (!r->width || !r->height || r->width > 3392u || r->height > 2400u ||
+		    r->dst_x > 3392u - r->width || r->dst_y > 2400u - r->height ||
+		    !r->stride || r->stride > 0xffffu || (r->stride & 3u) != 0u ||
+		    (uint64_t)r->src_x + r->width > r->stride / 4u) {
+			return false;
+		}
+		if (require_iova && (r->iova < OV_IOVA || r->iova >= OV_IOVA + OV_SLOTS * OV_SLOT_BYTES)) {
+			return false;
+		}
+		const uint32_t end_x = r->dst_x + r->width;
+		bool any = false;
+		for (unsigned lm = 0; lm < 4; lm++) {
+			const uint32_t left = lm * 848u, right = left + 848u;
+			const uint32_t x1 = r->dst_x > left ? r->dst_x : left;
+			const uint32_t x2 = end_x < right ? end_x : right;
+			if (x2 <= x1) continue;
+			const uint32_t pair_base = (lm < 2u) ? 0u : 1696u;
+			plan->sl[e][lm].sz = (r->height << 16) | (x2 - x1);
+			plan->sl[e][lm].src_xy = (r->src_y << 16) | (r->src_x + x1 - r->dst_x);
+			plan->sl[e][lm].dst_xy = (r->dst_y << 16) | (x1 - pair_base);
+			lm_hit[e][lm] = 1u;
+			if (lm < max_p && (used_pipes & (1u << lm)) == 0u) {
+				plan->sl[e][lm].pipe = (uint8_t)lm;
+				used_pipes |= (1u << lm);
+			}
+			any = true;
+		}
+		if (!any) return false;
+		plan->active_layer_mask |= (1u << e);
+		plan->opaque[e] = r->opaque_rgb ? 1u : 0u;
+		plan->top_x = r->dst_x; plan->top_y = r->dst_y;
+		plan->top_w = r->width; plan->top_h = r->height;
+	}
+	for (unsigned e = 0; e < count; e++) {
+		for (unsigned lm = 0; lm < 4; lm++) {
+			if (!lm_hit[e][lm] || plan->sl[e][lm].pipe != 0xffu) continue;
+			uint8_t pick = 0xffu;
+			for (unsigned p = 0; p < max_p; p++) {
+				if ((used_pipes & (1u << p)) == 0u) {
+					pick = (uint8_t)p;
+					break;
+				}
+			}
+			if (pick == 0xffu) return false;
+			plan->sl[e][lm].pipe = pick;
+			used_pipes |= (1u << pick);
+		}
+	}
+	for (unsigned e = 0; e < count; e++) {
+		if ((plan->active_layer_mask & (1u << e)) == 0u) continue;
+		for (unsigned pair = 0; pair < 2; pair++) {
+			const uint8_t pL = plan->sl[e][pair * 2u].pipe;
+			const uint8_t pR = plan->sl[e][pair * 2u + 1u].pipe;
+			if (pL != 0xffu && pR != 0xffu) {
+				plan->sel[e][pair] = ((uint32_t)ov_dma_sel[pR] << 8) | ov_dma_sel[pL];
+			} else if (pL != 0xffu) {
+				plan->sel[e][pair] = 0xc000u | ov_dma_sel[pL];
+			} else if (pR != 0xffu) {
+				plan->sel[e][pair] = 0xc000u | ov_dma_sel[pR];
+			} else {
+				plan->sel[e][pair] = 0xc0c0u;
+			}
+		}
+		for (unsigned lm = 0; lm < 4; lm++) {
+			const uint8_t p = plan->sl[e][lm].pipe;
+			if (p == 0xffu) continue;
+			plan->pipe_mask |= (1u << p);
+			plan->fetch_bits |= ov_dma_fetch[p];
+			plan->dma_flush |= ov_dma_flush[p];
+		}
+	}
+	return true;
+}
+
+bool
+iceland_dpu_ov_ready(void)
+{
+	return d.live && ov != NULL && ov->ready;
+}
+
+uint32_t
+iceland_dpu_ov_max_layers(void)
+{
+	return (ov != NULL && ov->ready) ? ov->max_layers : 1u;
+}
+
+int
+iceland_dpu_ov_enable_get(void)
+{
+	return (ov != NULL && ov->ready && __atomic_load_n(&ov->enabled, __ATOMIC_ACQUIRE) != 0u) ? 1 : 0;
+}
+
+int
+iceland_dpu_ov_enable_set(int en)
+{
+	if (ov == NULL || !ov->ready) {
+		return -1;
+	}
+	const uint32_t v = en ? 1u : 0u;
+	__atomic_store_n(&ov->enabled, v, __ATOMIC_RELEASE);
+	if (v == 0u && ov->active) {
+		(void)iceland_dpu_ov_disable(true);
+	}
+	return 0;
+}
+
+uint32_t
+iceland_dpu_ov_map(unsigned slot, const uint64_t *pages, unsigned count)
+{
+	if (!d.live || ov == NULL || !ov->ready || d.ov_l3 == 0 ||
+	    slot >= OV_SLOTS || pages == NULL || count == 0 || count > OV_SLOT_BYTES / 0x1000) {
+		return 0;
+	}
+	uint64_t *l3 = table(d.ov_idx + slot * (OV_SLOT_BYTES >> 21));
+	for (unsigned i = 0; i < OV_SLOT_BYTES / 0x1000; i++) {
+		l3[i] = i < count ? LEAF(pages[i]) : 0;
+	}
+	clean((vm_offset_t)l3, OV_SLOT_BYTES / 0x1000 * 8);
+	tlb_all();
+	ov->maps++;
+	return OV_IOVA + slot * OV_SLOT_BYTES;
+}
+
+bool
+iceland_dpu_ov_can_plan(const struct IcelandDpuOvReq *reqs, unsigned count)
+{
+	if (ov == NULL || !ov->ready || __atomic_load_n(&ov->enabled, __ATOMIC_ACQUIRE) == 0u) {
+		return false;
+	}
+	struct ov_scene_plan plan;
+	return ov_plan_scene(reqs, count, false, &plan);
+}
+
+bool
+iceland_dpu_ov_stage_scene(const struct IcelandDpuOvReq *reqs, unsigned count)
+{
+	if (!d.live || ov == NULL || !ov->ready || hakios_iceland_dpu_faulted()) {
+		return false;
+	}
+	if (__atomic_load_n(&ov->enabled, __ATOMIC_ACQUIRE) == 0u) {
+		return iceland_dpu_ov_disable(false);
+	}
+	struct ov_scene_plan plan;
+	if (!ov_plan_scene(reqs, count, true, &plan)) {
+		return false;
+	}
+	if (plan.active_layer_mask == 0u) {
+		return iceland_dpu_ov_disable(false);
+	}
+	ov_save_stages_once();
+	for (unsigned p = 0; p < OV_MAX_PIPES; p++) {
+		if ((plan.pipe_mask & (1u << p)) != 0u && !ov_ensure_clk(p)) {
+			return false;
+		}
+	}
+	for (unsigned e = 0; e < count; e++) {
+		if ((plan.active_layer_mask & (1u << e)) == 0u) continue;
+		const struct IcelandDpuOvReq *r = &reqs[e];
+		const uint32_t fmt = r->opaque_rgb ? 0x000236ffu : 0x000237ffu;
+		for (unsigned lm = 0; lm < 4; lm++) {
+			const uint8_t p = plan.sl[e][lm].pipe;
+			if (p == 0xffu) continue;
+			const uint32_t sb = ov_dma_base[p];
+			const uint32_t r0 = sb + 0x1000u;
+			const uint32_t vig = rec0[lm] - 0x1000u;
+			wr(d.mdss, sb + 0x10u, 0u);
+			for (uint32_t q = 0x28u; q <= 0x38u; q += 4u) {
+				wr(d.mdss, sb + q, rd(d.mdss, vig + q));
+			}
+			wr(d.mdss, r0 + 0x00u, fmt);
+			wr(d.mdss, r0 + 0x04u, 0x03020001u); /* BGRA unpack */
+			wr(d.mdss, r0 + 0x08u, 0x80000000u); /* PE_OVERRIDE */
+			wr(d.mdss, r0 + 0x14u, plan.sl[e][lm].sz);
+			wr(d.mdss, r0 + 0x18u, plan.sl[e][lm].src_xy);
+			wr(d.mdss, r0 + 0x1cu, plan.sl[e][lm].sz);
+			wr(d.mdss, r0 + 0x20u, plan.sl[e][lm].dst_xy);
+			wr(d.mdss, r0 + 0x24u, 0u);
+			wr(d.mdss, r0 + 0x28u, 0u);
+			wr(d.mdss, r0 + 0x40u, 0u);
+			wr(d.mdss, r0 + 0x44u, 0u);
+			wr(d.mdss, r0 + 0x4cu, r->iova);
+			wr(d.mdss, r0 + 0x50u, 0u);
+			wr(d.mdss, r0 + 0x54u, 0u);
+			wr(d.mdss, r0 + 0x58u, 0u);
+			wr(d.mdss, r0 + 0x5cu, r->stride);
+			wr(d.mdss, r0 + 0x60u, 0u);
+			wr(d.mdss, r0 + 0x78u, rd(d.mdss, rec0[lm] + 0x78u));
+		}
+	}
+	bool route_changed = (!ov->active) || (plan.pipe_mask != ov->active_mask) ||
+	    (plan.active_layer_mask != ov->active_layer_mask);
+	for (unsigned e = 0; !route_changed && e < OV_MAX_LAYERS; e++) {
+		if (plan.sel[e][0] != ov->cur_sel[e][0] ||
+		    plan.sel[e][1] != ov->cur_sel[e][1] ||
+		    plan.opaque[e] != ov->cur_opaque[e]) {
+			route_changed = true;
+		}
+	}
+	const uint32_t retired = ov->active_mask & ~plan.pipe_mask;
+	if (retired != 0u) ov->retire_clk_mask |= retired;
+	ov->retire_clk_mask &= ~plan.pipe_mask;
+
+	uint32_t dma_flush = plan.dma_flush;
+	if (route_changed) {
+		for (unsigned e = 0; e < OV_MAX_LAYERS; e++) {
+			const uint32_t blend_op = plan.opaque[e] ? 0x40000100u : 0x40000600u;
+			for (unsigned i = 0; i < 4; i++) {
+				const uint32_t st = 0x104000u + i * 0x8000u + OV_STAGE0_OFF + e * 0x30u;
+				const uint32_t sel = plan.sel[e][i < 2u ? 0u : 1u];
+				if (sel != 0xc0c0u) {
+					wr(d.mdss, st + 0x00u, blend_op);
+					wr(d.mdss, st + 0x04u, sel);
+					wr(d.mdss, st + 0x08u, 0x03ff0000u);
+				} else {
+					for (unsigned k = 0; k < 3; k++) {
+						wr(d.mdss, st + k * 4u, ov->saved_lm[i][e][k]);
+					}
+				}
+			}
+			ov->cur_sel[e][0] = plan.sel[e][0];
+			ov->cur_sel[e][1] = plan.sel[e][1];
+			ov->cur_opaque[e] = plan.opaque[e];
+		}
+		const uint32_t cur_keep = cur.armed ? (rd(d.mdss, 0x200fcu) & ((1u << 4) | (1u << 5))) : 0u;
+		const uint32_t pipes = OV_VIG_MASK | plan.fetch_bits | cur_keep;
+		wr(d.mdss, 0x200fcu, pipes);
+		wr(d.mdss, 0x2012cu, pipes);
+		dma_flush |= OV_LM_FLUSH | (1u << 17);
+	}
+	ov->active = true;
+	ov->active_mask = plan.pipe_mask;
+	ov->active_layer_mask = plan.active_layer_mask;
+	ov->pending_flush = dma_flush;
+	ov->cur_dst_x = plan.top_x; ov->cur_dst_y = plan.top_y;
+	ov->cur_w = plan.top_w; ov->cur_h = plan.top_h;
+	ov->stages++;
+	return true;
+}
+
+bool
+iceland_dpu_ov_disable(bool flush_now)
+{
+	if (ov == NULL || (!ov->active && !ov->active_mask && !ov->pending_flush)) {
+		return true;
+	}
+	const uint32_t prev = ov->active_mask;
+	ov->active = false;
+	ov->active_mask = 0u;
+	ov->active_layer_mask = 0u;
+	ov->cur_w = 0u;
+	ov->cur_h = 0u;
+	for (unsigned e = 0; e < OV_MAX_LAYERS; e++) {
+		ov->cur_sel[e][0] = 0xc0c0u;
+		ov->cur_sel[e][1] = 0xc0c0u;
+		ov->cur_opaque[e] = 0u;
+	}
+	if (prev != 0u) ov->retire_clk_mask |= prev;
+	if (!d.live) {
+		ov->pending_flush = 0u;
+		return true;
+	}
+	if (ov->saved) {
+		for (unsigned i = 0; i < 4; i++) {
+			for (unsigned e = 0; e < OV_MAX_LAYERS; e++) {
+				const uint32_t st = 0x104000u + i * 0x8000u + OV_STAGE0_OFF + e * 0x30u;
+				for (unsigned k = 0; k < 3; k++) {
+					wr(d.mdss, st + k * 4u, ov->saved_lm[i][e][k]);
+				}
+			}
+		}
+	}
+	const uint32_t cur_keep = cur.armed ? (rd(d.mdss, 0x200fcu) & ((1u << 4) | (1u << 5))) : 0u;
+	wr(d.mdss, 0x200fcu, OV_VIG_MASK | cur_keep);
+	wr(d.mdss, 0x2012cu, OV_VIG_MASK | cur_keep);
+	const uint32_t fl = OV_LM_FLUSH | (1u << 17);
+	ov->disables++;
+	if (flush_now) {
+		ov->pending_flush = 0u;
+		ov->last_flush = fl;
+		ctl0_flush(fl, false);
+	} else {
+		ov->pending_flush = fl;
+	}
+	return true;
+}
+
+bool
+iceland_dpu_ov_commit_only(void)
+{
+	if (!d.live || ov == NULL || hakios_iceland_dpu_faulted()) {
+		return false;
+	}
+	const uint32_t fl = ov->pending_flush;
+	if (fl == 0u) {
+		return true;
+	}
+	ov_release_retired_clks();
+	ov->pending_flush = 0u;
+	ov->last_flush = fl;
+	ctl0_flush(fl, false);
+	ov->commits++;
+	return true;
+}
+
+static void
+ov_stop(bool quiet)
+{
+	if (ov == NULL) {
+		return;
+	}
+	if (d.live && (ov->active || ov->active_mask || ov->clk_forced)) {
+		if (ov->saved) {
+			for (unsigned i = 0; i < 4; i++) {
+				for (unsigned e = 0; e < OV_MAX_LAYERS; e++) {
+					const uint32_t st = 0x104000u + i * 0x8000u + OV_STAGE0_OFF + e * 0x30u;
+					for (unsigned k = 0; k < 3; k++) {
+						wr(d.mdss, st + k * 4u, ov->saved_lm[i][e][k]);
+					}
+				}
+			}
+		}
+		wr(d.mdss, 0x200fcu, OV_VIG_MASK);
+		wr(d.mdss, 0x2012cu, OV_VIG_MASK);
+		ctl0_flush(OV_LM_FLUSH | (1u << 17), quiet);
+		for (unsigned p = 0; p < OV_MAX_PIPES; p++) {
+			if ((ov->clk_forced & (1u << p)) != 0u) {
+				wr(d.mdss, ov_dma_base[p], ov->saved_clk[p]);
+			}
+		}
+	}
+	ov->active = false;
+	ov->active_mask = 0u;
+	ov->active_layer_mask = 0u;
+	ov->pending_flush = 0u;
+	ov->clk_forced = 0u;
+	ov->retire_clk_mask = 0u;
+}
+
+void
+iceland_dpu_ov_stat(char *out, uint32_t out_sz)
+{
+	if (!out || out_sz == 0) {
+		return;
+	}
+	if (ov == NULL || !ov->ready) {
+		snprintf(out, out_sz, "ov=0");
+		return;
+	}
+	snprintf(out, out_sz,
+	    "rdy=1 en=%u act=%u lmask=%#x pmask=%#x pipes=%u maxl=%u maps=%u stg=%u com=%u dis=%u",
+	    __atomic_load_n(&ov->enabled, __ATOMIC_ACQUIRE),
+	    ov->active ? 1u : 0u, ov->active_layer_mask, ov->active_mask,
+	    ov->pipe_count, ov->max_layers, ov->maps, ov->stages, ov->commits, ov->disables);
+}
+
+static int
+sysctl_ice_dpu_ov_enable SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	uint32_t val = (uint32_t)iceland_dpu_ov_enable_get();
+	int error = sysctl_handle_int(oidp, &val, 0, req);
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	return iceland_dpu_ov_enable_set(val != 0u ? 1 : 0) == 0 ? 0 : ENODEV;
+}
+SYSCTL_PROC(_hw_iceland, OID_AUTO, dpu_ov_enable, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY,
+    0, 0, sysctl_ice_dpu_ov_enable, "IU", "SM8850P DPU 4-layer hardware overlay engine enable");
+
+static int
+sysctl_ice_dpu_ov_stat SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char buf[160];
+	iceland_dpu_ov_stat(buf, sizeof(buf));
+	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+SYSCTL_PROC(_hw_iceland, OID_AUTO, dpu_ov_stat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_ice_dpu_ov_stat, "A", "SM8850P DPU 4-layer hardware overlay engine status");
+
 #endif /* XNU_TARGET_OS_OSX */

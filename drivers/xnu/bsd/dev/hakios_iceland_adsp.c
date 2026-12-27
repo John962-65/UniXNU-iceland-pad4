@@ -64,6 +64,7 @@
 #include <libkern/zlib.h>
 #include <libkern/crypto/sha2.h>
 #include "hakios_iceland_adsp.h"
+#include "hakios_iceland_adsp_sb.h"
 
 extern uint32_t psci_smp_hvc;          /* osfmk/arm64/psci_smp.c: 1 = QEMU's virt, not the Pad */
 
@@ -122,7 +123,30 @@ static void dsp_stop_first(void);       /* STAB (B-S2): icedsp_stopfirst=1, befo
  * should be, or with icequiet=0 (family 0x100, the repeating traces; the test boots' mask 0xf8 leaves it on as well).
  */
 #define say_if(wrong, ...) do { if ((wrong) || !hakios_icequiet(0x100u)) { say(__VA_ARGS__); } } while (0)
-static volatile int ice_snd_live;       /* the sound service's loop runs: kern.icesnd_live */
+static volatile int ice_snd_live;
+/* Wave 7.31 (GuangYiDing #158): SM8850P 6-PA Closed-Loop SpeakerBoost 7.0 (opt-in iceamp_sboost=1|2, default 0) */
+static uint32_t sboost_mode(void);
+static void sboost_aud_rx(uint64_t ctx, int32_t ret);
+static void sboost_aud_poll(void);
+static bool sboost_is_active(void);
+static bool sboost_prepare(struct gchan *apps, uint32_t map_handle);
+static uint32_t tone_handle; /* fwd */
+static bool sboost_open_and_start(struct gchan *apps, bool fe_first);
+static bool sboost_be_resume(struct gchan *apps);
+static bool sboost_be_stop(struct gchan *apps);
+static void sboost_close(struct gchan *apps);
+static void sboost_format_status(char *out, size_t cap);
+
+static int
+sysctl_iceamp_sboost SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char out[192];
+	sboost_format_status(out, sizeof(out));
+	return SYSCTL_OUT(req, out, strlen(out) + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, iceamp_sboost, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_iceamp_sboost, "A",
+    "TFA986x ADSP SpeakerBoost 7.0 status (opt-in iceamp_sboost=1|2)");
 #define LESSER(a, b) ((a) < (b) ? (a) : (b))
 #define GREATER(a, b) ((a) > (b) ? (a) : (b))
 
@@ -1852,6 +1876,27 @@ smc8(uint64_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t
 	register uint64_t x3 __asm__("x3") = b;
 	register uint64_t x4 __asm__("x4") = c;
 	register uint64_t x5 __asm__("x5") = 0;
+	register uint64_t x6 __asm__("x6") = *session;
+	register uint64_t x7 __asm__("x7") = 0;
+
+	__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3), "+r" (x4), "+r" (x5), "+r" (x6),
+	    "+r" (x7) : : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+	*session = x6;
+	*r1 = x1;
+	*r2 = x2;
+	return x0;
+}
+
+static uint64_t
+smc8_ext(uint64_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t d,
+    uint64_t *session, uint64_t *r1, uint64_t *r2)
+{
+	register uint64_t x0 __asm__("x0") = fn;
+	register uint64_t x1 __asm__("x1") = arginfo;
+	register uint64_t x2 __asm__("x2") = a;
+	register uint64_t x3 __asm__("x3") = b;
+	register uint64_t x4 __asm__("x4") = c;
+	register uint64_t x5 __asm__("x5") = d;
 	register uint64_t x6 __asm__("x6") = *session;
 	register uint64_t x7 __asm__("x7") = 0;
 
@@ -4146,8 +4191,10 @@ gpr_call2(struct gchan *ch, uint32_t src, uint32_t port, uint32_t opcode, const 
 		gpr_waits = false;
 		return -1;
 	}
-	while (now_us() - t0 < 2000000ull && !g_broken && !dsp_fatal()) {
+	const uint64_t gpr_wait_us = (sboost_mode() != 0u) ? 4000000ull : 2000000ull;
+	while (now_us() - t0 < gpr_wait_us && !g_broken && !dsp_fatal()) {
 		g_pump();
+		sboost_aud_poll();
 		mic_meanwhile(false);
 		if (gpr_rx_seq != seq) {
 			seq = gpr_rx_seq;
@@ -4351,6 +4398,10 @@ au_be_start(struct gchan *apps)
 	uint8_t b[128], *o = b;
 	bool ok;
 
+	if (sboost_is_active()) {
+		au_be_runs = true;
+		return sboost_be_resume(apps);
+	}
 	au_be_runs = true;
 	au_param(&o, AU_IID_MFC, 0x08001024, 24);
 	au_put(&o, 48000); au_put16(&o, 32); au_put16(&o, 8);
@@ -4407,6 +4458,10 @@ au_be_start(struct gchan *apps)
 static bool
 au_be_stop(struct gchan *apps)
 {
+	if (sboost_is_active()) {
+		au_be_runs = au_be_runs && !sboost_be_stop(apps);
+		return !au_be_runs;
+	}
 	uint8_t b[32];
 	const uint32_t n = au_mgmt(b, AU_SG);
 
@@ -4460,7 +4515,21 @@ audio_c1(struct gchan *apps, uint32_t tone, bool *tone_ok)
 	}
 	clock = s == 0;
 	ok = clock;
-	if (ok) {
+	bool sb_used = false;
+	if (ok && sboost_mode() != 0u && tone_handle != 0u) {
+		if (sboost_prepare(apps, tone_handle) && sboost_mode() >= 2u) {
+			if (sboost_open_and_start(apps, fe_first)) {
+				opened = true;
+				sb_used = true;
+				au_be_runs = true;
+				ok = true;
+			} else {
+				say("sboost: Stage-2 closed-loop failed; failing closed to Wave 7.29 open-loop audio\n");
+				sboost_close(apps);
+			}
+		}
+	}
+	if (ok && !sb_used) {
 		uint32_t n = au_graph_open(b, fe_first);
 
 		s = gpr_call(apps, APM_IID, APM_CMD_GRAPH_OPEN_, b, n, 0xffffffffu, fe_first ?
@@ -4490,8 +4559,12 @@ audio_c1(struct gchan *apps, uint32_t tone, bool *tone_ok)
 		uint32_t n;
 
 		(void)au_be_stop(apps);
-		n = au_mgmt(b, AU_SG);
-		(void)gpr_call(apps, APM_IID, APM_CMD_GRAPH_CLOSE_, b, n, 0xffffffffu, "APM: GRAPH_CLOSE");
+		if (sb_used) {
+			sboost_close(apps);
+		} else {
+			n = au_mgmt(b, AU_SG);
+			(void)gpr_call(apps, APM_IID, APM_CMD_GRAPH_CLOSE_, b, n, 0xffffffffu, "APM: GRAPH_CLOSE");
+		}
 	}
 	if (clock && dsp_holdclk()) {
 		au_tdm_held = true;     /* KIT3 G1: the vote stays (yzddmr6 ar_speaker_steps_held: no release step) */
@@ -4928,6 +5001,12 @@ c2_setup(void)
 		say("c2: no memory\n");
 		return false;
 	}
+	/* Wave 7.30 (yzddmr6 #808): snapshot context bank registers on stack for clean rollback on SMR bind failure */
+	static const uint32_t cb_offs[10] = { 0x10, 0x30, 0x20, 0x24, 0x28, 0x2c, 0x34, 0x38, 0x3c, 0x00 };
+	uint32_t cb_saved[10];
+	for (unsigned k = 0; k < 10; k++) {
+		cb_saved[k] = rd(c2.cb + cb_offs[k]);
+	}
 	l1 = (uint64_t *)c2.tables;
 	l2 = (uint64_t *)(c2.tables + 0x1000);
 	l3 = (uint64_t *)(c2.tables + 0x2000);
@@ -4972,6 +5051,17 @@ c2_setup(void)
 		if (!adsp_smr_pair_set("c2", c2.smmu, nsmr, c2.bank, want, fsmr, &c2.smr, c2.found_smr, c2.found_s2cr)) {
 			c2.live = true;
 			c2_teardown();          /* the bank as found (its streams were put back already) */
+			wr(c2.cb, 0);           /* SCTLR = 0 before restoring bank regs (#808) */
+			settle();
+			for (unsigned k = 0; k < 10; k++) {
+				wr(c2.cb + cb_offs[k], cb_saved[k]);
+			}
+			wr(c2.smmu + 0x60, ~0u);        /* TLBIALLNSNH */
+			wr(c2.smmu + 0x70, ~0u);        /* TLBGSYNC */
+			for (int i = 0; i < 1000 && (rd(c2.smmu + 0x74) & 1u); i++) {
+				delay_for_interval(10, NSEC_PER_USEC);
+			}
+			settle();
 			return false;
 		}
 	}
@@ -5143,11 +5233,14 @@ c2_dsp_unmap(struct gchan *apps, uint32_t handle)
 #define FRPC_SID_POS            56u
 #define FRPC_SESSION            3u
 
+#define FRPC_SBOOST_BUF_SIZE    (144u * 0x1000u)        /* 576 KiB: slots 0..15 SensorsPD, 16..143 AudioPD */
+
 static struct {
 	vm_offset_t smmu, cb, tables, buf;
 	uint32_t smr, bank, page, npage, ncb, found_smr[2], found_s2cr[2], found_cbar;
+	uint32_t buf_size, aud_smr, aud_found_smr[2], aud_found_s2cr[2];
 	struct ufs_census census;
-	bool live;
+	bool live, aud_smr_live;
 } fx;
 
 static void
@@ -5233,8 +5326,9 @@ fx_setup(void)
 	if (!ufs_census(fx.smmu, fx.page, fx.npage, ncb, "frpc", "before", &fx.census, false)) {
 		return false;
 	}
+	fx.buf_size = (sboost_mode() != 0u) ? FRPC_SBOOST_BUF_SIZE : C2_BUF_SIZE;
 	if (kmem_alloc(kernel_map, &fx.tables, C2_TABLES_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) !=
-	    KERN_SUCCESS || kmem_alloc(kernel_map, &fx.buf, C2_BUF_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+	    KERN_SUCCESS || kmem_alloc(kernel_map, &fx.buf, fx.buf_size, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
 	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		say("frpc: no memory\n");
 		return false;
@@ -5247,7 +5341,7 @@ fx_setup(void)
 	pa3 = kvtophys(fx.tables + 0x2000);
 	l1[(FRPC_IOVA >> 30) & 0x1ff] = pa2 | 3;
 	l2[(FRPC_IOVA >> 21) & 0x1ff] = pa3 | 3;
-	for (uint32_t i = 0; i < C2_BUF_SIZE / 0x1000; i++) {
+	for (uint32_t i = 0; i < fx.buf_size / 0x1000; i++) {
 		uint64_t pa = kvtophys(fx.buf + i * 0x1000);
 
 		/* page | AF | inner shareable | read/write | AttrIndx 1 (WBRWA: dma-coherent) | nG | XN */
@@ -5255,7 +5349,7 @@ fx_setup(void)
 		    1ull << 2 | 1ull << 11 | 3ull << 53;
 	}
 	c2_clean(fx.tables, C2_TABLES_SIZE);
-	c2_clean(fx.buf, C2_BUF_SIZE);
+	c2_clean(fx.buf, fx.buf_size);
 	say("frpc: tables at %#llx / %#llx / %#llx, buffer 64 KB at IOVA %#llx (first page %#llx); the DSP would be given "
 	    "IOVA | %u << %u = %#llx (fastrpc.c kaanapali sid_pos)\n", pa1, pa2, pa3, FRPC_IOVA, kvtophys(fx.buf),
 	    FRPC_SESSION, FRPC_SID_POS, FRPC_IOVA | (uint64_t)FRPC_SESSION << FRPC_SID_POS);
@@ -5303,6 +5397,14 @@ fx_teardown(void)
 	}
 	say("frpc: before the teardown: bank %u FSR %#x FAR %#x_%08x FSYNR0 %#x\n", fx.bank, rd(fx.cb + 0x58),
 	    rd(fx.cb + 0x64), rd(fx.cb + 0x60), rd(fx.cb + 0x68));
+	if (fx.aud_smr_live) {
+		fx_twr("AUD SMR (VALID off)", 0x800 + 4 * fx.aud_smr, fx.aud_found_smr[0], false);
+		fx_twr("AUD SMR (VALID off)", 0x800 + 4 * (fx.aud_smr + 1), fx.aud_found_smr[1], false);
+		settle();
+		fx_twr("AUD S2CR (as found)", 0xc00 + 4 * fx.aud_smr, fx.aud_found_s2cr[0], false);
+		fx_twr("AUD S2CR (as found)", 0xc00 + 4 * (fx.aud_smr + 1), fx.aud_found_s2cr[1], false);
+		fx.aud_smr_live = false;
+	}
 	fx_twr("SMR (VALID off)", 0x800 + 4 * fx.smr, fx.found_smr[0], false);
 	fx_twr("SMR (VALID off)", 0x800 + 4 * (fx.smr + 1), fx.found_smr[1], false);
 	settle();
@@ -5414,6 +5516,10 @@ frpc_rx(const uint8_t *p, uint32_t len)
 	}
 	const uint64_t ctx = (uint64_t)le32(p) | (uint64_t)le32(p + 4) << 32;
 	const int32_t ret = (int32_t)le32(p + 8);
+	if ((ctx & 0xffu) == FRPC_PD_AUDIO) {
+		sboost_aud_rx(ctx, ret);
+		return;
+	}
 	struct frpc_rx_ring *r = __atomic_load_n(&frpc_ring, __ATOMIC_ACQUIRE);
 
 	if (r != NULL) {
@@ -6104,6 +6210,1308 @@ frpc_level_22a(uint32_t level)
 	    MARK_FAIL);
 	return level < 2 || attached;
 }
+
+/*
+ * ============================================================================================================
+ * Wave 7.31: SM8850P 6-PA Closed-Loop TFA9865/TFA9866 ADSP SpeakerBoost 7.0 Engine (GuangYiDing #158)
+ * - Opt-in via boot-arg iceamp_sboost=1 (S1 probe) or iceamp_sboost=2 (S2 live closed-loop, fail-closed)
+ * - Zero static __DATA growth: state & buffers heap-allocated on demand via kalloc_data
+ * - Single-threaded non-blocking AudioPD reverse-tunnel pumped alongside g_pump() in gpr_call2() & snd_run()
+ * ============================================================================================================
+ */
+#define SB_AUD_READ_MAX         (400u * 1024u)
+#define SB_AUD_INBUF_MAX        4096u
+#define SB_AUD_ENC_MAX          (SB_AUD_READ_MAX + 512u)
+#define SB_AUD_FDS              8u
+#define SB_AUD_CTL_SLOT         16u
+#define SB_AUD_NEXT2_SLOT       20u
+#define SB_AUD_NEXT2_MAX_PAGES  124u
+
+struct sboost_aud_fd {
+	uint8_t *data;
+	uint32_t size;
+	uint32_t pos;
+	bool used;
+};
+
+struct sboost_state {
+	uint32_t mode;
+	bool heap_assigned;
+	vm_offset_t heap_va;
+	uint64_t heap_pa;
+
+	bool aud_attached;
+	bool aud_ready;
+	bool aud_next2_pending;
+	uint32_t aud_seq;
+	uint64_t aud_next2_ctx;
+	uint32_t aud_next2_span;
+	uint32_t aud_next2_meta;
+	uint32_t aud_next2_rctx;
+	uint32_t aud_next2_res;
+	uint32_t aud_next2_retlen;
+	uint32_t aud_next2_pout[4];
+
+	volatile uint64_t aud_rsp_ctx;
+	volatile int32_t aud_rsp_ret;
+	volatile uint32_t aud_rsp_seq;
+	uint32_t aud_last_seq;
+
+	uint32_t aud_reqs;
+	uint32_t aud_opens;
+	uint32_t aud_misses;
+	uint32_t aud_reads;
+	uint32_t aud_bytes;
+	uint32_t aud_stats;
+	struct sboost_aud_fd fds[SB_AUD_FDS];
+
+	uint8_t *ret_enc;       /* SB_AUD_ENC_MAX */
+	uint8_t *read_buf;      /* SB_AUD_READ_MAX */
+	uint8_t in_bufs[SB_AUD_INBUF_MAX];
+	char err_buf[256];
+
+	bool amdb_ok;
+	bool s1_probe_ok;
+	bool acdb_loaded;
+	uint8_t *acdb_buf;
+	uint32_t acdb_len;
+	uint32_t acdb_nrec;
+	uint32_t acdb_rx_ok;
+	uint32_t acdb_rx_fail;
+	bool acdb_pushed;
+
+	uint32_t map_handle;
+	bool rx_open;
+	bool vi_open;
+	bool active;
+	bool api_ok;
+	uint32_t api_maj, api_min, api_rev;
+	char fallback[48];
+};
+
+static struct sboost_state *sb_st;
+
+static uint32_t
+sboost_mode(void)
+{
+	static int cached = -1;
+	if (cached < 0) {
+		uint32_t v = 0u;
+		(void)PE_parse_boot_argn("iceamp_sboost", &v, sizeof(v));
+		cached = (int)(v > 2u ? 2u : v);
+	}
+	return (uint32_t)cached;
+}
+
+static bool
+sboost_is_active(void)
+{
+	return sb_st != NULL && sb_st->active;
+}
+
+static void
+sboost_set_fallback(const char *why)
+{
+	if (sb_st != NULL && sb_st->fallback[0] == '\0' && why != NULL) {
+		strlcpy(sb_st->fallback, why, sizeof(sb_st->fallback));
+	}
+}
+
+static void
+sboost_format_status(char *out, size_t cap)
+{
+	uint32_t m = sboost_mode();
+	if (sb_st == NULL) {
+		snprintf(out, cap, "mode=%u amps=%u active=0 state=%s", m, TFA_OPD2513_AMPS,
+		    m == 0u ? "off" : "uninitialized");
+		return;
+	}
+	snprintf(out, cap,
+	    "mode=%u active=%u aud_pd=%u amdb=%u s1=%u opens=%u bytes=%u acdb=%u/%u api=%u.%u.%u fb=%s",
+	    sb_st->mode, sb_st->active ? 1u : 0u, sb_st->aud_ready ? 1u : 0u,
+	    sb_st->amdb_ok ? 1u : 0u, sb_st->s1_probe_ok ? 1u : 0u,
+	    sb_st->aud_opens, sb_st->aud_bytes, sb_st->acdb_rx_ok, sb_st->acdb_nrec,
+	    sb_st->api_maj, sb_st->api_min, sb_st->api_rev,
+	    sb_st->fallback[0] != '\0' ? sb_st->fallback : "none");
+}
+
+static struct sboost_state *
+sboost_ensure_state(void)
+{
+	if (sb_st != NULL) {
+		return sb_st;
+	}
+	struct sboost_state *st = kalloc_data(sizeof(*st), Z_WAITOK | Z_ZERO);
+	if (st == NULL) {
+		return NULL;
+	}
+	st->ret_enc = kalloc_data(SB_AUD_ENC_MAX, Z_WAITOK | Z_ZERO);
+	st->read_buf = kalloc_data(SB_AUD_READ_MAX, Z_WAITOK | Z_ZERO);
+	if (st->ret_enc == NULL || st->read_buf == NULL) {
+		if (st->ret_enc != NULL) kfree_data(st->ret_enc, SB_AUD_ENC_MAX);
+		if (st->read_buf != NULL) kfree_data(st->read_buf, SB_AUD_READ_MAX);
+		kfree_data(st, sizeof(*st));
+		return NULL;
+	}
+	st->mode = sboost_mode();
+	sb_st = st;
+	return st;
+}
+
+static void
+sboost_aud_rx(uint64_t ctx, int32_t ret)
+{
+	if (sb_st == NULL) {
+		return;
+	}
+	__atomic_store_n(&sb_st->aud_rsp_ctx, ctx, __ATOMIC_RELEASE);
+	__atomic_store_n(&sb_st->aud_rsp_ret, ret, __ATOMIC_RELEASE);
+	__atomic_fetch_add(&sb_st->aud_rsp_seq, 1u, __ATOMIC_RELEASE);
+}
+
+/* Program free SMR pair >= 13 for compute-cb@4 (<0x1004 0x80>, <0x1044 0x20>) onto fx.bank */
+static bool
+sboost_aud_smr_up(void)
+{
+	if (!fx.live || fx.smmu == 0 || fx.buf_size < FRPC_SBOOST_BUF_SIZE) {
+		say("sboost: fx SMMU not ready (live=%u buf_size=%#x)\n", fx.live ? 1u : 0u, fx.buf_size);
+		return false;
+	}
+	if (fx.aud_smr_live) {
+		return true;
+	}
+	uint32_t nsmr = rd(fx.smmu + 0x20) & 0xffu;
+	for (uint32_t i = 0u; i < nsmr; i++) {
+		uint32_t smr = rd(fx.smmu + 0x800 + 4u * i);
+		if (smr >> 31) {
+			uint32_t id = smr & 0x7fffu, mask = (smr >> 16) & 0x7fffu;
+			if (((0x1004u ^ id) & ~mask & 0x7fffu) == 0u || ((0x1044u ^ id) & ~mask & 0x7fffu) == 0u) {
+				say("sboost: stream 0x1004/0x1044 already matched by SMR %u (%#x)\n", i, smr);
+				return false;
+			}
+		}
+	}
+	const uint32_t want[2] = { (1u << 31) | (0x80u << 16) | 0x1004u, (1u << 31) | (0x20u << 16) | 0x1044u };
+	for (uint32_t at = 13u; at + 1u < nsmr; at++) {
+		if (at == fx.smr || at == fx.smr + 1u || at + 1u == fx.smr) {
+			continue;
+		}
+		uint32_t f0 = rd(fx.smmu + 0x800 + 4u * at);
+		uint32_t f1 = rd(fx.smmu + 0x800 + 4u * (at + 1u));
+		if ((f0 >> 31) || (f1 >> 31)) {
+			continue;
+		}
+		fx.aud_smr = at;
+		fx.aud_found_smr[0] = f0;
+		fx.aud_found_smr[1] = f1;
+		fx.aud_found_s2cr[0] = rd(fx.smmu + 0xc00 + 4u * at);
+		fx.aud_found_s2cr[1] = rd(fx.smmu + 0xc00 + 4u * (at + 1u));
+		wr(fx.smmu + 0xc00 + 4u * at, fx.bank);
+		wr(fx.smmu + 0xc00 + 4u * (at + 1u), fx.bank);
+		settle();
+		wr(fx.smmu + 0x800 + 4u * at, want[0]);
+		wr(fx.smmu + 0x800 + 4u * (at + 1u), want[1]);
+		settle();
+		if (rd(fx.smmu + 0x800 + 4u * at) != want[0] || rd(fx.smmu + 0x800 + 4u * (at + 1u)) != want[1]) {
+			wr(fx.smmu + 0x800 + 4u * at, f0);
+			wr(fx.smmu + 0x800 + 4u * (at + 1u), f1);
+			wr(fx.smmu + 0xc00 + 4u * at, fx.aud_found_s2cr[0]);
+			wr(fx.smmu + 0xc00 + 4u * (at + 1u), fx.aud_found_s2cr[1]);
+			continue;
+		}
+		fx.aud_smr_live = true;
+		say("sboost: compute-cb@4 SMR %u/%u SET (0x1004/0x80, 0x1044/0x20 -> bank %u)\n", at, at + 1u, fx.bank);
+		return true;
+	}
+	say("sboost: no free SMR pair for compute-cb@4\n");
+	return false;
+}
+
+/* Assign early no-map 8 MiB 4 MiB-aligned <4G heap (carved in arm_vm_outside_init) HLOS -> LPASS|ADSP_HEAP */
+extern uint64_t arm_vm_sboost_heap_pa;
+
+static bool
+sboost_assign_adsp_heap(struct sboost_state *st)
+{
+	if (st->heap_assigned) {
+		return true;
+	}
+	uint64_t hpa = arm_vm_sboost_heap_pa;
+	if (hpa == 0 || (hpa & (SBOOST_HEAP_ALIGN - 1u)) != 0 || hpa + SBOOST_HEAP_SIZE > 0x100000000ull) {
+		say("sboost: no-map adsp-rpc-remote-heap unavailable (pa=%#llx)\n", hpa);
+		sboost_set_fallback("heap_nomap");
+		return false;
+	}
+	vm_offset_t desc_va = 0;
+	kern_return_t kr = kmem_alloc_contig(kernel_map, &desc_va, PAGE_SIZE, PAGE_MASK, 0, 0,
+	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT);
+	if (kr != KERN_SUCCESS || desc_va == 0) {
+		say("sboost: desc_va alloc failed kr=%d\n", kr);
+		sboost_set_fallback("scm_desc_alloc");
+		return false;
+	}
+	uint8_t *dv = (uint8_t *)desc_va;
+	uint64_t dpa = kvtophys(desc_va);
+	bzero(dv, 0x200u);
+	uint32_t src_vmid = QCOM_SCM_VMID_HLOS;
+	memcpy(dv + 0x00u, &src_vmid, sizeof(src_vmid));
+	uint64_t mem_info[2] = { hpa, SBOOST_HEAP_SIZE };
+	memcpy(dv + 0x40u, mem_info, sizeof(mem_info));
+	struct {
+		uint32_t vmid;
+		uint32_t perm;
+		uint64_t ctx;
+		uint32_t ctx_sz;
+		uint32_t unused;
+	} dst[2] = {
+		{ QCOM_SCM_VMID_LPASS, QCOM_SCM_PERM_RWX, 0ull, 0u, 0u },
+		{ QCOM_SCM_VMID_ADSP_HEAP, QCOM_SCM_PERM_RWX, 0ull, 0u, 0u },
+	};
+	memcpy(dv + 0x80u, dst, sizeof(dst));
+	uint64_t ext_args[7] = { 4ull, dpa + 0x80ull, 48ull, 0ull, 0ull, 0ull, 0ull };
+	memcpy(dv + 0x100u, ext_args, sizeof(ext_args));
+	c2_clean(desc_va, PAGE_SIZE);
+
+	const uint64_t fn = SCM_FN(QCOM_SCM_SVC_MP, QCOM_SCM_MP_ASSIGN);
+	const uint64_t arginfo = 7u | ((uint64_t)QCOM_SCM_RO << 4) | ((uint64_t)QCOM_SCM_RO << 8) | ((uint64_t)QCOM_SCM_RO << 12);
+	uint64_t session = 0, r0 = 0, r1 = 0, r2 = 0;
+
+	lck_mtx_lock(&hakios_iceland_scm_lock);
+	uint64_t t0 = now_us();
+	for (unsigned tries = 0; tries < 200u; tries++) {
+		r0 = smc8_ext(fn, arginfo, dpa + 0x40ull, 16ull, dpa + 0x00ull, dpa + 0x100ull, &session, &r1, &r2);
+		if (r0 == SCM_INTERRUPTED) {
+			if (now_us() - t0 > 5000000ull) break;
+			continue;
+		}
+		if ((int64_t)r0 == SCM_V2_EBUSY) {
+			sleep_ms(30);
+			continue;
+		}
+		break;
+	}
+	lck_mtx_unlock(&hakios_iceland_scm_lock);
+	kmem_free(kernel_map, desc_va, PAGE_SIZE);
+
+	say("sboost: SCM MP_ASSIGN(%#llx + %#x, HLOS->LPASS|ADSP_HEAP): r0=%lld r1=%#llx\n",
+	    hpa, SBOOST_HEAP_SIZE, (long long)r0, r1);
+	if (r0 != 0 || r1 != 0) {
+		sboost_set_fallback("scm_mp_assign");
+		return false;
+	}
+	st->heap_va = 0;
+	st->heap_pa = hpa;
+	st->heap_assigned = true;
+	return true;
+}
+
+/* Synchronous FastRPC invoke on AudioPD (PD=1, SID=4) */
+static int32_t
+sboost_aud_invoke_sync(struct gchan *ch, uint32_t cid, uint32_t handle, uint32_t method,
+    struct frpc_buf *in, unsigned nin, struct frpc_buf *out, unsigned nout,
+    unsigned slot, uint32_t pages_span, uint32_t wait_ms, const char *what)
+{
+	struct sboost_state *st = sb_st;
+	const unsigned n = nin + nout;
+	if (st == NULL || ch == NULL || n > 8u || (slot + pages_span) * 0x1000u > fx.buf_size) {
+		return INT32_MIN;
+	}
+	vm_offset_t va = fx.buf + (vm_offset_t)slot * 0x1000u;
+	uint64_t dsp = (FRPC_IOVA + (uint64_t)slot * 0x1000u) | ((uint64_t)FRPC_SESSION_AUDIO << FRPC_SID_POS);
+	uint32_t meta = 40u * n + 8u * 16u + 4u * 64u + 4u;
+	uint32_t off = (meta + 127u) & ~127u;
+	uint32_t span = pages_span * 0x1000u;
+	uint8_t *b = (uint8_t *)va;
+
+	bzero(b, span);
+	for (unsigned i = 0u; i < n; i++) {
+		struct frpc_buf *x = i < nin ? &in[i] : &out[i - nin];
+		uint64_t pv = 0, page = 0, pages = 0;
+		if (x->len != 0u) {
+			off = (off + 127u) & ~127u;
+			if (off + x->len > span) {
+				say("sboost: aud_invoke(%s): buffer overflow (%u > %u)\n", what, off + x->len, span);
+				return INT32_MIN;
+			}
+			pv = va + off;
+			page = (dsp + off) & ~0xfffull;
+			pages = (((dsp + off + x->len - 1u) & ~0xfffull) - page) / 0x1000u + 1u;
+			if (i < nin) {
+				memcpy(b + off, x->ptr, x->len);
+			}
+			off += x->len;
+		}
+		memcpy(b + 16u * i, &pv, 8);
+		*(uint64_t *)(void *)(b + 16u * i + 8u) = x->len;
+		*(uint32_t *)(void *)(b + 16u * n + 8u * i) = x->len ? 1u : 0u;
+		*(uint32_t *)(void *)(b + 16u * n + 8u * i + 4u) = i;
+		*(uint64_t *)(void *)(b + 24u * n + 16u * i) = page;
+		*(uint64_t *)(void *)(b + 24u * n + 16u * i + 8u) = pages * 0x1000u;
+	}
+	c2_clean(va, span);
+
+	st->aud_seq++;
+	uint64_t ctx = ((uint64_t)((slot + 1u) & 0xffu) << 8) | ((uint64_t)st->aud_seq << 16) | FRPC_PD_AUDIO;
+	uint32_t sc = ((method & 0x1fu) << 24) | ((nin & 0xffu) << 16) | ((nout & 0xffu) << 8);
+	uint32_t w[10] = {
+		cid, 1002u, (uint32_t)ctx, (uint32_t)(ctx >> 32),
+		handle, sc, (uint32_t)dsp, (uint32_t)(dsp >> 32),
+		(off + 0xfffu) & ~0xfffu, 0u
+	};
+	uint32_t seq0 = __atomic_load_n(&st->aud_rsp_seq, __ATOMIC_ACQUIRE);
+	if (!g_tx_data(ch, w, sizeof(w))) {
+		say("sboost: aud_invoke(%s): TX failed\n", what);
+		return INT32_MIN;
+	}
+	for (uint64_t t0 = now_us(); now_us() - t0 < (uint64_t)wait_ms * 1000ull && !g_broken && !dsp_fatal();) {
+		g_pump();
+		uint32_t cur = __atomic_load_n(&st->aud_rsp_seq, __ATOMIC_ACQUIRE);
+		if (cur != seq0) {
+			seq0 = cur;
+			uint64_t got_ctx = __atomic_load_n(&st->aud_rsp_ctx, __ATOMIC_ACQUIRE);
+			int32_t got_ret = __atomic_load_n(&st->aud_rsp_ret, __ATOMIC_ACQUIRE);
+			if (got_ctx == ctx) {
+				st->aud_last_seq = cur;
+				c2_clean(va, span);
+				off = (meta + 127u) & ~127u;
+				for (unsigned i = 0u; i < n; i++) {
+					struct frpc_buf *x = i < nin ? &in[i] : &out[i - nin];
+					if (x->len != 0u) {
+						off = (off + 127u) & ~127u;
+						if (i >= nin) {
+							memcpy(x->ptr, b + off, x->len);
+						}
+						off += x->len;
+					}
+				}
+				say("sboost: aud_invoke(%s): retval %d (%#x)\n", what, got_ret, (uint32_t)got_ret);
+				return got_ret;
+			}
+		}
+		sleep_ms(1);
+	}
+	say("sboost: aud_invoke(%s): TIMEOUT (%u ms)\n", what, wait_ms);
+	return INT32_MIN;
+}
+
+static bool
+sboost_aud_safe_basename(const char *raw, char *out, size_t cap)
+{
+	if (raw == NULL || raw[0] == '\0') return false;
+	for (const char *c = raw; *c; c++) {
+		if (c[0] == '.' && c[1] == '.') return false;
+	}
+	const char *base = raw;
+	for (const char *c = raw; *c; c++) {
+		if (*c == '/') base = c + 1;
+	}
+	if (base[0] == '\0') return false;
+	size_t n = 0;
+	for (const char *c = base; *c; c++, n++) {
+		char ch = *c;
+		bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+		    (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.';
+		if (!ok || n + 1u >= cap) return false;
+	}
+	strlcpy(out, base, cap);
+	return true;
+}
+
+static bool
+sboost_aud_is_dsp_dir(const char *p)
+{
+	static const char *const dirs[] = {
+		"/odm/lib/rfsa/adsp", "/odm/lib/rfsa/adsp/",
+		"/vendor/lib/rfsa/adsp", "/vendor/lib/rfsa/adsp/",
+		"/vendor/dsp/adsp", "/vendor/dsp/adsp/",
+		"/system/lib/rfsa/adsp", "/system/lib/rfsa/adsp/",
+	};
+	for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+		if (strcmp(p, dirs[i]) == 0) return true;
+	}
+	return false;
+}
+
+static bool
+sboost_vfs_read_file(const char *raw_name, uint8_t **out_buf, uint32_t *out_sz, bool stat_only)
+{
+	char base[96], path[192];
+	if (out_buf != NULL) *out_buf = NULL;
+	if (out_sz != NULL) *out_sz = 0u;
+	if (!sboost_aud_safe_basename(raw_name, base, sizeof(base))) {
+		return false;
+	}
+	const char *roots[2] = { "/private/var/ngpu/adsp/", NULL };
+	char alt_root[128];
+	snprintf(alt_root, sizeof(alt_root), "%s/dsp/adsp/", frpc_root);
+	roots[1] = alt_root;
+
+	for (unsigned r = 0u; r < 2u; r++) {
+		snprintf(path, sizeof(path), "%s%s", roots[r], base);
+		uint64_t fsz = 0;
+		bool is_dir = false;
+		if (!frpc_stat_path(path, &fsz, &is_dir) || is_dir || fsz == 0 || fsz > 2u * 1024u * 1024u) {
+			continue;
+		}
+		if (stat_only) {
+			if (out_sz != NULL) *out_sz = (uint32_t)fsz;
+			return true;
+		}
+		uint8_t *buf = kalloc_data((vm_size_t)fsz, Z_WAITOK);
+		if (buf == NULL) {
+			return false;
+		}
+		uint32_t got = 0;
+		int e = frpc_read_path(path, 0, buf, (uint32_t)fsz, &got);
+		if (e != 0 || got != (uint32_t)fsz) {
+			kfree_data(buf, (vm_size_t)fsz);
+			return false;
+		}
+		if (out_buf != NULL) *out_buf = buf;
+		if (out_sz != NULL) *out_sz = (uint32_t)fsz;
+		return true;
+	}
+	return false;
+}
+
+static uint32_t
+sboost_aud_apps_std(struct sboost_state *st, uint32_t method, const uint8_t *const *p,
+    const uint32_t *s, unsigned got, unsigned nout, uint32_t *res)
+{
+	static const char dsp_lib_path[] = "/vendor/lib/rfsa/adsp";
+	uint32_t po[24];
+	uint32_t sz[4] = { 0u, 0u, 0u, 0u };
+	const void *pp[4] = { po, st->read_buf, NULL, NULL };
+	uint32_t ext_id = (method == 31u && got >= 1u && s[0] >= 4u) ? le32(p[0]) : 0u;
+
+	bzero(po, sizeof(po));
+	*res = 0xffffffffu;
+
+	if ((method == 0u && got >= 3u) || (method == 19u && got >= 5u)) {
+		/* fopen(name, mode) or fopen_with_env(env, delim, name, mode) */
+		unsigned ni = (method == 19u) ? 3u : 1u;
+		unsigned mi = (method == 19u) ? 4u : 2u;
+		char nm[160], md[16];
+		size_t nl = LESSER(s[ni], (uint32_t)(sizeof(nm) - 1u));
+		size_t ml = LESSER(s[mi], (uint32_t)(sizeof(md) - 1u));
+		memcpy(nm, p[ni], nl); nm[nl] = '\0';
+		memcpy(md, p[mi], ml); md[ml] = '\0';
+		sz[0] = 4u;
+		if (md[0] == 'w' || md[0] == 'a' || strchr(md, '+') != NULL) {
+			*res = 1u;
+		} else {
+			uint8_t *fdata = NULL;
+			uint32_t fsz = 0u;
+			if (sboost_vfs_read_file(nm, &fdata, &fsz, false)) {
+				unsigned fd = SB_AUD_FDS;
+				for (unsigned i = 0u; i < SB_AUD_FDS; i++) {
+					if (!st->fds[i].used) { fd = i; break; }
+				}
+				if (fd < SB_AUD_FDS) {
+					st->fds[fd].data = fdata;
+					st->fds[fd].size = fsz;
+					st->fds[fd].pos = 0u;
+					st->fds[fd].used = true;
+					po[0] = fd + 1u;
+					*res = 0u;
+					st->aud_opens++;
+					say("sboost: aud-frpc fopen OK #%u: '%s' (%u B, fd=%u)\n", st->aud_opens, nm, fsz, fd + 1u);
+				} else {
+					kfree_data(fdata, fsz);
+				}
+			} else {
+				st->aud_misses++;
+				say("sboost: aud-frpc fopen MISS: '%s'\n", nm);
+			}
+		}
+	} else if (method == 4u && got >= 1u && s[0] >= 8u) {
+		/* fread(fd, want) -> {read, eof}, data[want] */
+		uint32_t fd = le32(p[0]) - 1u;
+		uint32_t want = le32(p[0] + 4u);
+		sz[0] = 8u;
+		if (fd < SB_AUD_FDS && st->fds[fd].used && want <= SB_AUD_READ_MAX) {
+			struct sboost_aud_fd *f = &st->fds[fd];
+			uint32_t rem = (f->pos < f->size) ? (f->size - f->pos) : 0u;
+			uint32_t n = LESSER(want, rem);
+			bzero(st->read_buf, want);
+			if (n > 0u) {
+				memcpy(st->read_buf, f->data + f->pos, n);
+				f->pos += n;
+			}
+			po[0] = n;
+			po[1] = (n < want) ? 1u : 0u;
+			sz[1] = want;
+			*res = 0u;
+			st->aud_reads++;
+			st->aud_bytes += n;
+		}
+	} else if (method == 3u && got >= 1u && s[0] >= 4u) {
+		/* fclose */
+		uint32_t fd = le32(p[0]) - 1u;
+		if (fd < SB_AUD_FDS && st->fds[fd].used) {
+			if (st->fds[fd].data != NULL) kfree_data(st->fds[fd].data, st->fds[fd].size);
+			bzero(&st->fds[fd], sizeof(st->fds[fd]));
+			*res = 0u;
+		}
+	} else if (method == 2u && got >= 1u && s[0] >= 4u) {
+		/* flen -> u64 */
+		uint32_t fd = le32(p[0]) - 1u;
+		sz[0] = 8u;
+		if (fd < SB_AUD_FDS && st->fds[fd].used) {
+			uint64_t fsz = st->fds[fd].size;
+			memcpy(po, &fsz, 8);
+			*res = 0u;
+		}
+	} else if (method == 8u && got >= 1u && s[0] >= 4u) {
+		/* ftell -> u32 */
+		uint32_t fd = le32(p[0]) - 1u;
+		sz[0] = 4u;
+		if (fd < SB_AUD_FDS && st->fds[fd].used) {
+			po[0] = st->fds[fd].pos;
+			*res = 0u;
+		}
+	} else if (method == 9u && got >= 1u && s[0] >= 12u) {
+		/* fseek */
+		uint32_t fd = le32(p[0]) - 1u;
+		int32_t off = (int32_t)le32(p[0] + 4u);
+		uint32_t wh = le32(p[0] + 8u);
+		if (fd < SB_AUD_FDS && st->fds[fd].used && wh <= 2u) {
+			int64_t base = (wh == 0u) ? 0 : (wh == 1u ? (int64_t)st->fds[fd].pos : (int64_t)st->fds[fd].size);
+			int64_t np = base + off;
+			if (np >= 0) {
+				st->fds[fd].pos = (uint32_t)np;
+				*res = 0u;
+			}
+		}
+	} else if (method == 10u && got >= 1u && s[0] >= 4u) {
+		/* ftell64 -> u64 */
+		uint32_t fd = le32(p[0]) - 1u;
+		sz[0] = 8u;
+		if (fd < SB_AUD_FDS && st->fds[fd].used) {
+			uint64_t pos = st->fds[fd].pos;
+			memcpy(po, &pos, 8);
+			*res = 0u;
+		}
+	} else if (method == 12u && got >= 1u && s[0] >= 4u) {
+		/* feof */
+		uint32_t fd = le32(p[0]) - 1u;
+		sz[0] = 4u;
+		if (fd < SB_AUD_FDS && st->fds[fd].used) {
+			po[0] = (st->fds[fd].pos >= st->fds[fd].size) ? 1u : 0u;
+			*res = 0u;
+		}
+	} else if (method == 13u && got >= 1u && s[0] >= 4u) {
+		/* ferror */
+		uint32_t fd = le32(p[0]) - 1u;
+		sz[0] = 4u;
+		if (fd < SB_AUD_FDS && st->fds[fd].used) {
+			po[0] = 0u;
+			*res = 0u;
+		}
+	} else if (method == 16u && got >= 2u && s[0] >= 8u) {
+		/* getenv */
+		uint32_t vcap = le32(p[0] + 4u);
+		char env[64];
+		size_t el = LESSER(s[1], (uint32_t)(sizeof(env) - 1u));
+		memcpy(env, p[1], el); env[el] = '\0';
+		sz[0] = 4u;
+		sz[1] = vcap <= SB_AUD_READ_MAX ? vcap : 0u;
+		if (sz[1] != 0u) bzero(st->read_buf, sz[1]);
+		if (strcmp(env, "ADSP_LIBRARY_PATH") == 0 || strcmp(env, "DSP_LIBRARY_PATH") == 0) {
+			uint32_t plen = (uint32_t)sizeof(dsp_lib_path);
+			po[0] = plen;
+			uint32_t cp = LESSER(sz[1], plen);
+			if (cp != 0u) memcpy(st->read_buf, dsp_lib_path, cp);
+			*res = 0u;
+		}
+	} else if (method == 21u && got >= 4u && s[0] >= 12u) {
+		/* get_search_paths_with_env */
+		uint32_t num_in = le32(p[0] + 8u);
+		uint8_t *b = (uint8_t *)po;
+		uint32_t one = 1u;
+		uint16_t plen = (uint16_t)sizeof(dsp_lib_path);
+		memcpy(b + 0u, &one, 4);
+		memcpy(b + 4u, &plen, 2);
+		sz[0] = 6u;
+		if (num_in >= 1u && nout >= 2u && s[3] >= 4u) {
+			uint32_t cap0 = le32(p[3]);
+			if (cap0 <= SB_AUD_READ_MAX) {
+				bzero(st->read_buf, cap0);
+				uint32_t cp = LESSER(cap0, (uint32_t)sizeof(dsp_lib_path));
+				if (cp != 0u) memcpy(st->read_buf, dsp_lib_path, cp);
+				sz[1] = cap0;
+			}
+		}
+		*res = 0u;
+	} else if (method == 22u && got >= 2u) {
+		/* fileExists */
+		char nm[160];
+		size_t nl = LESSER(s[1], (uint32_t)(sizeof(nm) - 1u));
+		memcpy(nm, p[1], nl); nm[nl] = '\0';
+		uint32_t fsz = 0u;
+		bool ex = sboost_aud_is_dsp_dir(nm) || sboost_vfs_read_file(nm, NULL, &fsz, true);
+		((uint8_t *)po)[0] = ex ? 1u : 0u;
+		sz[0] = 1u;
+		*res = 0u;
+	} else if (method == 31u && ext_id == 0x1fu && got >= 2u) {
+		/* ext 0x1f: apps_std_stat -> 96 B */
+		char nm[160];
+		size_t nl = LESSER(s[1], (uint32_t)(sizeof(nm) - 1u));
+		memcpy(nm, p[1], nl); nm[nl] = '\0';
+		sz[0] = 96u;
+		st->aud_stats++;
+		bool is_dir = sboost_aud_is_dsp_dir(nm);
+		uint32_t fsz = 0u;
+		if (is_dir || sboost_vfs_read_file(nm, NULL, &fsz, true)) {
+			uint8_t *b = (uint8_t *)po;
+			uint64_t ino = (uint64_t)(st->aud_stats + 100u);
+			uint64_t fsz64 = is_dir ? 0ull : (uint64_t)fsz;
+			memcpy(b + 16u, &ino, 8);
+			po[6] = is_dir ? 040555u : 0100444u;
+			po[7] = 1u;
+			memcpy(b + 40u, &fsz64, 8);
+			*res = 0u;
+		}
+	} else if (method == 31u && (ext_id == 0x22u || ext_id == 0x24u)) {
+		/* fopen_fd / fopen_with_env_fd -> AEE_EUNSUPPORTED(20) so Hexagon falls back to fopen */
+		sz[0] = 8u;
+		*res = 20u;
+	}
+
+	if (*res != 0u) {
+		bzero(sz, sizeof(sz));
+		if (method == 31u) {
+			sz[0] = (ext_id == 0x1fu) ? 96u : (ext_id == 0x22u || ext_id == 0x24u) ? 8u : 0u;
+		} else if (method == 21u) {
+			sz[0] = 6u;
+		} else if (method == 22u) {
+			sz[0] = 1u;
+		} else {
+			sz[0] = (method == 19u || method == 0u || method == 8u || method == 12u || method == 13u) ? 4u :
+			    (method == 4u || method == 2u || method == 10u) ? 8u : 0u;
+			if (method == 4u && got >= 1u && s[0] >= 8u) {
+				uint32_t want = le32(p[0] + 4u);
+				if (want <= SB_AUD_READ_MAX) {
+					sz[1] = want;
+					bzero(st->read_buf, want);
+				}
+			}
+		}
+	}
+	return frpc_enc(st->ret_enc, SB_AUD_ENC_MAX, pp, sz, nout < 4u ? nout : 4u);
+}
+
+/* Submit one non-blocking adsp_listener_next2 call on AudioPD */
+static bool
+sboost_aud_submit_next2(struct sboost_state *st)
+{
+	struct gchan *ch = frpc_channel();
+	if (ch == NULL || !st->aud_ready) {
+		return false;
+	}
+	uint32_t pin[4] = { st->aud_next2_rctx, st->aud_next2_res, st->aud_next2_retlen, sizeof(st->in_bufs) };
+	bzero(st->aud_next2_pout, sizeof(st->aud_next2_pout));
+	bzero(st->in_bufs, sizeof(st->in_bufs));
+	struct frpc_buf in[2] = { { pin, sizeof(pin) }, { st->ret_enc, st->aud_next2_retlen } };
+	struct frpc_buf out[2] = { { st->aud_next2_pout, sizeof(st->aud_next2_pout) }, { st->in_bufs, sizeof(st->in_bufs) } };
+	const unsigned nin = 2u, nout = 2u, n = 4u;
+	uint32_t need_pages = (st->aud_next2_retlen + 8192u + 4095u) / 4096u;
+	if (need_pages < 10u) need_pages = 10u;
+	if (need_pages > SB_AUD_NEXT2_MAX_PAGES) need_pages = SB_AUD_NEXT2_MAX_PAGES;
+
+	vm_offset_t va = fx.buf + (vm_offset_t)SB_AUD_NEXT2_SLOT * 0x1000u;
+	uint64_t dsp = (FRPC_IOVA + (uint64_t)SB_AUD_NEXT2_SLOT * 0x1000u) | ((uint64_t)FRPC_SESSION_AUDIO << FRPC_SID_POS);
+	uint32_t meta = 40u * n + 8u * 16u + 4u * 64u + 4u;
+	uint32_t off = (meta + 127u) & ~127u;
+	uint32_t span = need_pages * 0x1000u;
+	uint8_t *b = (uint8_t *)va;
+
+	bzero(b, span);
+	for (unsigned i = 0u; i < n; i++) {
+		struct frpc_buf *x = i < nin ? &in[i] : &out[i - nin];
+		uint64_t pv = 0, page = 0, pages = 0;
+		if (x->len != 0u) {
+			off = (off + 127u) & ~127u;
+			if (off + x->len > span) {
+				say("sboost: next2 overflow (%u > %u)\n", off + x->len, span);
+				return false;
+			}
+			pv = va + off;
+			page = (dsp + off) & ~0xfffull;
+			pages = (((dsp + off + x->len - 1u) & ~0xfffull) - page) / 0x1000u + 1u;
+			if (i < nin) {
+				memcpy(b + off, x->ptr, x->len);
+			}
+			off += x->len;
+		}
+		memcpy(b + 16u * i, &pv, 8);
+		*(uint64_t *)(void *)(b + 16u * i + 8u) = x->len;
+		*(uint32_t *)(void *)(b + 16u * n + 8u * i) = x->len ? 1u : 0u;
+		*(uint32_t *)(void *)(b + 16u * n + 8u * i + 4u) = i;
+		*(uint64_t *)(void *)(b + 24u * n + 16u * i) = page;
+		*(uint64_t *)(void *)(b + 24u * n + 16u * i + 8u) = pages * 0x1000u;
+	}
+	c2_clean(va, span);
+
+	st->aud_seq++;
+	uint64_t ctx = ((uint64_t)((SB_AUD_NEXT2_SLOT + 1u) & 0xffu) << 8) | ((uint64_t)st->aud_seq << 16) | FRPC_PD_AUDIO;
+	uint32_t sc = (4u << 24) | (nin << 16) | (nout << 8);
+	uint32_t w[10] = {
+		FRPC_CID_AUDIO, 1002u, (uint32_t)ctx, (uint32_t)(ctx >> 32),
+		FRPC_HANDLE_LISTENER, sc, (uint32_t)dsp, (uint32_t)(dsp >> 32),
+		(off + 0xfffu) & ~0xfffu, 0u
+	};
+	if (!g_tx_data(ch, w, sizeof(w))) {
+		return false;
+	}
+	st->aud_next2_ctx = ctx;
+	st->aud_next2_span = span;
+	st->aud_next2_meta = meta;
+	st->aud_next2_pending = true;
+	return true;
+}
+
+/* Non-blocking poll: completes ready AudioPD next2 callback and immediately resubmits */
+static void
+sboost_aud_poll(void)
+{
+	struct sboost_state *st = sb_st;
+	if (st == NULL || !st->aud_ready || !st->aud_next2_pending) {
+		return;
+	}
+	for (unsigned burst = 0u; burst < 64u; burst++) {
+		uint32_t cur = __atomic_load_n(&st->aud_rsp_seq, __ATOMIC_ACQUIRE);
+		if (cur == st->aud_last_seq) {
+			break;
+		}
+		uint64_t got_ctx = __atomic_load_n(&st->aud_rsp_ctx, __ATOMIC_ACQUIRE);
+		int32_t got_ret = __atomic_load_n(&st->aud_rsp_ret, __ATOMIC_ACQUIRE);
+		st->aud_last_seq = cur;
+		if (got_ctx != st->aud_next2_ctx) {
+			continue;
+		}
+		st->aud_next2_pending = false;
+		if (got_ret != 0) {
+			say("sboost: aud-frpc next2 ended retval=%d\n", got_ret);
+			st->aud_ready = false;
+			break;
+		}
+		vm_offset_t va = fx.buf + (vm_offset_t)SB_AUD_NEXT2_SLOT * 0x1000u;
+		uint8_t *b = (uint8_t *)va;
+		c2_clean(va, st->aud_next2_span);
+
+		/* Extract out[0] (pout[4]) and out[1] (in_bufs) from slot buffer */
+		uint32_t off = (st->aud_next2_meta + 127u) & ~127u;
+		uint32_t lens[4] = { 16u, st->aud_next2_retlen, 16u, sizeof(st->in_bufs) };
+		for (unsigned i = 0u; i < 4u; i++) {
+			if (lens[i] != 0u) {
+				off = (off + 127u) & ~127u;
+				if (i == 2u) memcpy(st->aud_next2_pout, b + off, 16u);
+				else if (i == 3u) memcpy(st->in_bufs, b + off, sizeof(st->in_bufs));
+				off += lens[i];
+			}
+		}
+
+		uint32_t *pout = st->aud_next2_pout;
+		uint32_t method = (pout[2] >> 24) & 0x1fu;
+		uint32_t nin_arg = (pout[2] >> 16) & 0xffu;
+		uint32_t nout_arg = (pout[2] >> 8) & 0xffu;
+		uint32_t in_len = LESSER(pout[3], (uint32_t)sizeof(st->in_bufs));
+		const uint8_t *arg_p[8] = { NULL };
+		uint32_t arg_s[8] = { 0u };
+		unsigned got = frpc_dec(st->in_bufs, in_len, nin_arg, arg_p, arg_s);
+
+		st->aud_next2_rctx = pout[0];
+		st->aud_next2_res = 0xffffffffu;
+		st->aud_next2_retlen = 0u;
+		st->aud_reqs++;
+
+		if (pout[1] == 0u && method == 0u && got >= 2u) {
+			uint32_t po[2] = { 0u, 0u };
+			uint32_t sz[2] = { sizeof(po), 0u };
+			bzero(st->err_buf, sizeof(st->err_buf));
+			const void *pp[2] = { po, st->err_buf };
+			char nm[32];
+			bzero(nm, sizeof(nm));
+			memcpy(nm, arg_p[1], LESSER(arg_s[1], (uint32_t)(sizeof(nm) - 1u)));
+			uint32_t h = strcmp(nm, "apps_std") == 0 ? 1u : strcmp(nm, "apps_mem") == 0 ? 2u : 0u;
+			po[0] = h;
+			po[1] = h ? 0u : 0xffffffffu;
+			if (arg_s[0] >= 8u) {
+				sz[1] = LESSER(le32(arg_p[0] + 4u), (uint32_t)sizeof(st->err_buf));
+			}
+			st->aud_next2_retlen = frpc_enc(st->ret_enc, SB_AUD_ENC_MAX, pp, sz, nout_arg < 2u ? nout_arg : 2u);
+			st->aud_next2_res = h ? 0u : 0xffffffffu;
+			say("sboost: aud-frpc remotectl open('%s') -> hdl=%u\n", nm, h);
+		} else if (pout[1] == 0u && method == 1u) {
+			uint32_t po[1] = { 0u };
+			uint32_t sz[2] = { 4u, 0u };
+			const void *pp[2] = { po, NULL };
+			st->aud_next2_retlen = frpc_enc(st->ret_enc, SB_AUD_ENC_MAX, pp, sz, nout_arg < 2u ? nout_arg : 2u);
+			st->aud_next2_res = 0u;
+		} else if (pout[1] == 1u) {
+			st->aud_next2_retlen = sboost_aud_apps_std(st, method, arg_p, arg_s, got, nout_arg, &st->aud_next2_res);
+		} else {
+			uint32_t sz[4] = { 0u, 0u, 0u, 0u };
+			const void *pp[4] = { NULL, NULL, NULL, NULL };
+			st->aud_next2_retlen = frpc_enc(st->ret_enc, SB_AUD_ENC_MAX, pp, sz, nout_arg < 4u ? nout_arg : 4u);
+		}
+		if (!sboost_aud_submit_next2(st)) {
+			st->aud_ready = false;
+			break;
+		}
+		g_pump();
+	}
+}
+
+static bool
+sboost_audiopd_attach(struct sboost_state *st)
+{
+	if (st->aud_ready) {
+		return true;
+	}
+	struct gchan *ch = frpc_channel();
+	if (ch == NULL) {
+		say("sboost: fastrpcglink-apps-dsp channel not UP\n");
+		sboost_set_fallback("frpc_chan");
+		return false;
+	}
+	if (!fx.live && !fx_setup()) {
+		sboost_set_fallback("fx_setup");
+		return false;
+	}
+	if (!sboost_aud_smr_up()) {
+		sboost_set_fallback("aud_smr");
+		return false;
+	}
+	if (!sboost_assign_adsp_heap(st)) {
+		return false;
+	}
+	static const char pd_name[] = "audiopd";
+	uint32_t inbuf[3] = { FRPC_CID_AUDIO, (uint32_t)sizeof(pd_name), 1u };
+	uint64_t pages[2] = { st->heap_pa, SBOOST_HEAP_SIZE };
+	struct frpc_buf st_in[3] = {
+		{ inbuf, sizeof(inbuf) },
+		{ __DECONST(void *, pd_name), (uint32_t)sizeof(pd_name) },
+		{ pages, sizeof(pages) },
+	};
+	int32_t r = sboost_aud_invoke_sync(ch, 0u, FRPC_HANDLE_INIT, FRPC_RMID_CREATE_STATIC,
+	    st_in, 3u, NULL, 0u, SB_AUD_CTL_SLOT, 1u, 4000u, "CREATE_STATIC(audiopd)");
+	if (r != 0) {
+		sboost_set_fallback("create_static");
+		return false;
+	}
+	st->aud_attached = true;
+
+	static const char lst_name[] = "adsp_default_listener";
+	uint32_t open_in_p[2] = { (uint32_t)sizeof(lst_name), 256u };
+	uint32_t open_out_p[2] = { 0u, 0u };
+	bzero(st->err_buf, sizeof(st->err_buf));
+	struct frpc_buf oin[2] = { { open_in_p, sizeof(open_in_p) }, { __DECONST(void *, lst_name), (uint32_t)sizeof(lst_name) } };
+	struct frpc_buf oout[2] = { { open_out_p, sizeof(open_out_p) }, { st->err_buf, 256u } };
+	r = sboost_aud_invoke_sync(ch, FRPC_CID_AUDIO, 0u, 0u, oin, 2u, oout, 2u,
+	    SB_AUD_CTL_SLOT + 1u, 1u, 3000u, "aud remotectl_open(adsp_default_listener)");
+	if (r != 0 || open_out_p[0] == 0u) {
+		sboost_set_fallback("open_listener");
+		return false;
+	}
+	r = sboost_aud_invoke_sync(ch, FRPC_CID_AUDIO, open_out_p[0], 0u, NULL, 0u, NULL, 0u,
+	    SB_AUD_CTL_SLOT + 2u, 1u, 3000u, "aud adsp_default_listener_register");
+	if (r != 0) {
+		sboost_set_fallback("reg_listener");
+		return false;
+	}
+	r = sboost_aud_invoke_sync(ch, FRPC_CID_AUDIO, FRPC_HANDLE_LISTENER, 3u, NULL, 0u, NULL, 0u,
+	    SB_AUD_CTL_SLOT + 3u, 1u, 3000u, "aud adsp_listener_init2");
+	if (r != 0) {
+		sboost_set_fallback("init2_listener");
+		return false;
+	}
+	st->aud_ready = true;
+	st->aud_next2_rctx = 0u;
+	st->aud_next2_res = 0xffffffffu;
+	st->aud_next2_retlen = 0u;
+	if (!sboost_aud_submit_next2(st)) {
+		st->aud_ready = false;
+		sboost_set_fallback("submit_next2");
+		return false;
+	}
+	say("sboost: AudioPD reverse-tunnel READY (PD=1 cid=2 sid=4 heap=%#llx)\n", st->heap_pa);
+	return true;
+}
+
+static bool
+sboost_oob_cmd(struct gchan *apps, uint32_t dst_iid, uint32_t opcode, uint32_t payload_bytes,
+    uint32_t rsp_op, const char *what)
+{
+	if (sb_st == NULL || sb_st->map_handle == 0u || c2.buf == 0 || apps == NULL) {
+		return false;
+	}
+	c2_clean(c2.buf, (payload_bytes + 0xfffu) & ~0xfffu);
+	uint32_t w[10];
+	w[0] = (6u << 4) | (40u << 8);
+	w[1] = GPR_DOMAIN_ADSP | (GPR_DOMAIN_APPS << 8);
+	w[2] = APM_IID;
+	w[3] = dst_iid;
+	w[4] = 0u;
+	w[5] = opcode;
+	w[6] = (uint32_t)(C2_DSP_ADDR & 0xffffffffull);
+	w[7] = (uint32_t)(C2_DSP_ADDR >> 32);
+	w[8] = sb_st->map_handle;
+	w[9] = payload_bytes;
+
+	uint32_t seq = gpr_rx_seq;
+	uint64_t t0 = now_us();
+	gpr_waits = true;
+	if (dsp_fatal() || !g_tx_data(apps, w, sizeof(w))) {
+		gpr_waits = false;
+		say("sboost: %s: OOB TX failed\n", what);
+		return false;
+	}
+	while (now_us() - t0 < 4000000ull && !g_broken && !dsp_fatal()) {
+		g_pump();
+		sboost_aud_poll();
+		mic_meanwhile(false);
+		if (gpr_rx_seq != seq) {
+			seq = gpr_rx_seq;
+			if (gpr_rx_opcode == rsp_op || (gpr_rx_opcode == GPR_BASIC_RSP_RESULT && gpr_rx_w0 == opcode)) {
+				int32_t status = (gpr_rx_opcode == APM_CMD_RSP_GET_CFG) ? (int32_t)gpr_rx_w0 : (int32_t)gpr_rx_w1;
+				gpr_waits = false;
+				say_if(status != 0, "sboost: %s: %s (status %#x)\n", what,
+				    status == 0 ? "OK" : "REFUSED", status);
+				return status == 0 || (opcode == AR_OP_AMDB_REGISTER && status == 9);
+			}
+		}
+		sleep_ms(1);
+	}
+	gpr_waits = false;
+	say("sboost: %s: OOB NO ANSWER in 4 s\n", what);
+	return false;
+}
+
+static bool
+sboost_amdb_register(struct gchan *apps, struct sboost_state *st)
+{
+	if (st->amdb_ok) {
+		return true;
+	}
+	uint8_t *oob = (uint8_t *)c2.buf;
+	bzero(oob, 512u);
+	uint32_t len = sboost_build_amdb_payload(oob, 512u);
+	if (len == 0u) {
+		sboost_set_fallback("amdb_build");
+		return false;
+	}
+	if (!sboost_oob_cmd(apps, AR_AMDB_IID, AR_OP_AMDB_REGISTER, len, 0xffffffffu,
+	    "AMDB: REGISTER OPD2513 6-PA libtfadsp_{rx,tx}_6pa_sb7_0.so")) {
+		sboost_set_fallback("amdb_reg");
+		return false;
+	}
+	st->amdb_ok = true;
+	return true;
+}
+
+static bool
+sboost_load_acdb(struct sboost_state *st)
+{
+	if (st->acdb_loaded && st->acdb_buf != NULL) {
+		return true;
+	}
+	uint8_t *buf = NULL;
+	uint32_t sz = 0u, nrec = 0u;
+	if (!sboost_vfs_read_file("opd2513_sboost_acdb.bin", &buf, &sz, false)) {
+		say("sboost: opd2513_sboost_acdb.bin not found in /private/var/ngpu/adsp/\n");
+		sboost_set_fallback("acdb_missing");
+		return false;
+	}
+	if (!sboost_acdb_validate(buf, sz, &nrec)) {
+		say("sboost: opd2513_sboost_acdb.bin invalid (%u B)\n", sz);
+		kfree_data(buf, sz);
+		sboost_set_fallback("acdb_corrupt");
+		return false;
+	}
+	st->acdb_buf = buf;
+	st->acdb_len = sz;
+	st->acdb_nrec = nrec;
+	st->acdb_loaded = true;
+	say("sboost: loaded opd2513_sboost_acdb.bin (%u B, %u records)\n", sz, nrec);
+	return true;
+}
+
+static bool
+sboost_run_s1_probe(struct gchan *apps, struct sboost_state *st)
+{
+	uint8_t pkt[512];
+	uint32_t n = sboost_build_probe_rx_graph(pkt, sizeof(pkt));
+	bool rx_ok = (n != 0u) && gpr_call(apps, APM_IID, APM_CMD_GRAPH_OPEN_, pkt, n, 0xffffffffu,
+	    "sboost S1: GRAPH_OPEN TFA_PROBE_RX (0x1700b911)") == 0;
+	bool tx_ok = false;
+	if (rx_ok) {
+		n = sboost_build_probe_tx_graph(pkt, sizeof(pkt));
+		tx_ok = (n != 0u) && gpr_call(apps, APM_IID, APM_CMD_GRAPH_OPEN_, pkt, n, 0xffffffffu,
+		    "sboost S1: GRAPH_OPEN TFA_PROBE_TX (0x1700b912) + IMCL") == 0;
+	}
+	if (tx_ok) {
+		n = au_mgmt(pkt, AR_SG_TFA_PROBE_TX);
+		(void)gpr_call(apps, APM_IID, APM_CMD_GRAPH_CLOSE_, pkt, n, 0xffffffffu, "sboost S1: CLOSE PROBE_TX");
+	}
+	if (rx_ok) {
+		n = au_mgmt(pkt, AR_SG_TFA_PROBE_RX);
+		(void)gpr_call(apps, APM_IID, APM_CMD_GRAPH_CLOSE_, pkt, n, 0xffffffffu, "sboost S1: CLOSE PROBE_RX");
+	}
+	st->s1_probe_ok = rx_ok && tx_ok;
+	say("sboost: === Stage-1 Probe %s (rx=%u tx=%u aud_opens=%u aud_reads=%u aud_bytes=%u) ===\n",
+	    st->s1_probe_ok ? "PASS" : "FAIL", rx_ok ? 1u : 0u, tx_ok ? 1u : 0u,
+	    st->aud_opens, st->aud_reads, st->aud_bytes);
+	if (!st->s1_probe_ok) {
+		sboost_set_fallback("s1_probe_fail");
+	}
+	return st->s1_probe_ok;
+}
+
+static bool
+sboost_prepare(struct gchan *apps, uint32_t map_handle)
+{
+	struct sboost_state *st = sboost_ensure_state();
+	if (st == NULL) {
+		return false;
+	}
+	st->map_handle = map_handle;
+	st->fallback[0] = '\0';
+	say("sboost: === SpeakerBoost 7.0 prepare (iceamp_sboost=%u, 6x TFA9865MN1) ===\n", st->mode);
+	if (!sboost_audiopd_attach(st)) {
+		return false;
+	}
+	if (!sboost_amdb_register(apps, st)) {
+		return false;
+	}
+	if (st->mode == 1u) {
+		(void)sboost_run_s1_probe(apps, st);
+		return true;
+	}
+	return sboost_load_acdb(st);
+}
+
+static void
+sboost_query_api_version(struct gchan *apps, struct sboost_state *st)
+{
+	static const uint8_t cmd[3] = { 0x00u, 0x80u, 0xfeu }; /* GetApiVersion */
+	uint8_t *oob = (uint8_t *)c2.buf;
+	bzero(oob, 512u);
+	uint32_t packed = sboost_pack_param_oob(oob, 512u, AR_IID_TFA_RX, AR_TFA_PARAM_CMD, cmd, sizeof(cmd));
+	if (packed == 0u || !sboost_oob_cmd(apps, APM_IID, APM_CMD_SET_CFG_, packed, 0xffffffffu,
+	    "sboost: TFA_RX GetApiVersion CMD")) {
+		return;
+	}
+	for (uint64_t t0 = now_us(); now_us() - t0 < 20000ull && !g_broken && !dsp_fatal();) {
+		g_pump();
+		sboost_aud_poll();
+		sleep_ms(1);
+	}
+	bzero(oob, 512u);
+	packed = sboost_pack_param_oob(oob, 512u, AR_IID_TFA_RX, AR_TFA_PARAM_RESP, NULL, AR_TFA_RESP_MIN_BYTES);
+	if (packed == 0u || !sboost_oob_cmd(apps, APM_IID, AR_OP_APM_GET_CFG, packed, APM_CMD_RSP_GET_CFG,
+	    "sboost: TFA_RX GetApiVersion RSP")) {
+		return;
+	}
+	c2_clean(c2.buf, 512u);
+	if (sboost_parse_api_version(oob + 16u, AR_TFA_RESP_MIN_BYTES, &st->api_maj, &st->api_min, &st->api_rev)) {
+		st->api_ok = true;
+		say("sboost: === DSP GetApiVersion: v%u.%u.%u (6-PA CLOSED-LOOP LIVE) ===\n",
+		    st->api_maj, st->api_min, st->api_rev);
+	} else {
+		say("sboost: GetApiVersion raw: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+		    oob[16], oob[17], oob[18], oob[19], oob[20], oob[21],
+		    oob[22], oob[23], oob[24], oob[25], oob[26], oob[27]);
+	}
+}
+
+static bool
+sboost_open_and_start(struct gchan *apps, bool fe_first)
+{
+	struct sboost_state *st = sb_st;
+	if (st == NULL || !st->acdb_loaded || !st->amdb_ok || c2.buf == 0) {
+		return false;
+	}
+	uint8_t pkt[512];
+	uint32_t n = sboost_build_rx_graph(pkt, sizeof(pkt), AU_SG, AU_CONT, AU_IID_MFC, AU_IID_TDM, TONE_IID_LOG, fe_first);
+	if (n == 0u || gpr_call(apps, APM_IID, APM_CMD_GRAPH_OPEN_, pkt, n, 0xffffffffu,
+	    "sboost S2: GRAPH_OPEN AU_SG (MFC -> TFA_RX 0x40cc -> TDM_SINK)") != 0) {
+		sboost_set_fallback("rx_open");
+		return false;
+	}
+	st->rx_open = true;
+
+	n = sboost_build_vi_tx_graph(pkt, sizeof(pkt));
+	if (n == 0u || gpr_call(apps, APM_IID, APM_CMD_GRAPH_OPEN_, pkt, n, 0xffffffffu,
+	    "sboost S2: GRAPH_OPEN AU_SG_VI (TDM_SRC -> TFA_TX 0x4032 + IMCL)") != 0) {
+		sboost_set_fallback("vi_open");
+		return false;
+	}
+	st->vi_open = true;
+
+	/* 1. Configure MFC (0x6062) using OPD2513 ACDB 0x08001024 + 0x0800101f mixer matrix */
+	uint8_t *oob = (uint8_t *)c2.buf;
+	uint32_t cur = 16u;
+	struct sboost_acdb_rec rec;
+	while (sboost_acdb_next(st->acdb_buf, st->acdb_len, &cur, &rec)) {
+		if (rec.iid == AR_IID_ACDB_MFC) {
+			bzero(oob, 4096u);
+			uint32_t packed = sboost_pack_param_oob(oob, 4096u, AU_IID_MFC, rec.param_id, rec.data, rec.data_len);
+			if (packed == 0u || !sboost_oob_cmd(apps, APM_IID, APM_CMD_SET_CFG_, packed, 0xffffffffu,
+			    "sboost S2: MFC ACDB cfg")) {
+				sboost_set_fallback("mfc_cfg");
+				return false;
+			}
+		}
+	}
+
+	/* 2. Configure TDM_SINK (PRIMARY_TDM_RX_0: 8 x 32-bit, 48 kHz + ACDB 0x0800106A=2 lane mask + 0x0800113C) */
+	uint8_t b[256], *o;
+	bzero(b, 160u);
+	o = b;
+	au_param(&o, AU_IID_TDM, 0x0800101Bu, 48u - 16u);
+	au_put(&o, 0u); au_put(&o, 0u);
+	au_put16(&o, 1u); au_put16(&o, 1u);
+	au_put(&o, 0xffu);
+	au_put16(&o, 8u); au_put16(&o, 32u);
+	au_put16(&o, 1u); au_put16(&o, 0u); au_put16(&o, 1u); au_put16(&o, 0u);
+	o = b + 48u;
+	au_param(&o, AU_IID_TDM, 0x08001017u, 32u - 16u);
+	au_put(&o, 48000u); au_put16(&o, 32u); au_put16(&o, 8u); au_put(&o, 1u);
+	o = b + 80u;
+	au_param(&o, AU_IID_TDM, 0x08001018u, 24u - 16u);
+	au_put(&o, 1u);
+	o = b + 104u;
+	au_param(&o, AU_IID_TDM, 0x0800106Au, 4u);
+	au_put(&o, 2u); /* OPD2513 acdb_cal.acdb 0x4a3c: TDM_SINK data-line mask = 2 */
+	o = b + 128u;
+	au_param(&o, AU_IID_TDM, 0x0800113Cu, 16u);
+	if (gpr_call(apps, APM_IID, APM_CMD_SET_CFG_, b, 160u, 0xffffffffu, "sboost S2: TDM_SINK 8x32b") != 0) {
+		sboost_set_fallback("tdm_sink_cfg");
+		return false;
+	}
+
+	/* 3. Configure TDM_SRC (PRIMARY_TDM_TX_0: 8 x 32-bit, 48 kHz + ACDB 0x0800106A=1 lane mask + 0x0800113C) */
+	bzero(b, 160u);
+	o = b;
+	au_param(&o, AR_IID_TFA_VI_TDM_SRC, 0x0800101Bu, 48u - 16u);
+	au_put(&o, 0u); au_put(&o, 0u); /* LPAIF, PRIMARY TDM */
+	au_put16(&o, 1u); au_put16(&o, 1u); /* sync_src=INTERNAL(1), ctrl_data_out_enable=1 (exact OPD2513 acdb @0x2cd774) */
+	au_put(&o, 0xffu); /* 8 slots active */
+	au_put16(&o, 8u); au_put16(&o, 32u);
+	au_put16(&o, 1u); au_put16(&o, 0u); au_put16(&o, 1u); au_put16(&o, 0u); /* sync_mode=LONG(1), invert=0, delay=1 */
+	o = b + 48u;
+	au_param(&o, AR_IID_TFA_VI_TDM_SRC, 0x08001017u, 32u - 16u);
+	au_put(&o, 48000u); au_put16(&o, 32u); au_put16(&o, 8u); au_put(&o, 1u);
+	o = b + 80u;
+	au_param(&o, AR_IID_TFA_VI_TDM_SRC, 0x08001018u, 24u - 16u);
+	au_put(&o, 1u);
+	o = b + 104u;
+	au_param(&o, AR_IID_TFA_VI_TDM_SRC, 0x0800106Au, 4u);
+	au_put(&o, 1u); /* OPD2513 acdb_cal.acdb 0x4a62: TDM_SRC data-line mask = 1 */
+	o = b + 128u;
+	au_param(&o, AR_IID_TFA_VI_TDM_SRC, 0x0800113Cu, 16u);
+	if (gpr_call(apps, APM_IID, APM_CMD_SET_CFG_, b, 160u, 0xffffffffu, "sboost S2: TDM_SRC VI 8x32b") != 0) {
+		sboost_set_fallback("tdm_src_cfg");
+		return false;
+	}
+	cur = 16u;
+	while (sboost_acdb_next(st->acdb_buf, st->acdb_len, &cur, &rec)) {
+		if (rec.iid == AR_IID_TFA_VI_TDM_SRC || rec.iid == AR_IID_TFA_TX) {
+			bzero(oob, 4096u);
+			uint32_t packed = sboost_pack_param_oob(oob, 4096u, rec.iid, rec.param_id, rec.data, rec.data_len);
+			if (packed == 0u || !sboost_oob_cmd(apps, APM_IID, APM_CMD_SET_CFG_, packed, 0xffffffffu,
+			    "sboost S2: VI_TX ACDB cfg")) {
+				sboost_set_fallback("vi_tx_cfg");
+				return false;
+			}
+		}
+	}
+
+	/* 4. Push all 74 OPD2513 TFA_RX (0x40cc) ACDB calibration params via OOB SET_CFG */
+	st->acdb_rx_ok = 0u;
+	st->acdb_rx_fail = 0u;
+	cur = 16u;
+	while (sboost_acdb_next(st->acdb_buf, st->acdb_len, &cur, &rec)) {
+		if (rec.iid != AR_IID_TFA_RX) continue;
+		bzero(oob, 4096u);
+		uint32_t packed = sboost_pack_param_oob(oob, 4096u, AR_IID_TFA_RX, rec.param_id, rec.data, rec.data_len);
+		if (packed == 0u || !sboost_oob_cmd(apps, APM_IID, APM_CMD_SET_CFG_, packed, 0xffffffffu,
+		    "sboost S2: TFA_RX ACDB")) {
+			st->acdb_rx_fail++;
+			say("sboost: TFA_RX param 0x%08x (%u B) FAILED\n", rec.param_id, rec.data_len);
+			sboost_set_fallback("acdb_rx_cfg");
+			return false;
+		}
+		st->acdb_rx_ok++;
+	}
+	st->acdb_pushed = true;
+	say("sboost: pushed TFA_RX ACDB params %u OK (fail=%u)\n", st->acdb_rx_ok, st->acdb_rx_fail);
+
+	/* 5. PREPARE & START both AU_SG (0x4006) and AU_SG_VI (0x4007) */
+	if (!sboost_be_resume(apps)) {
+		sboost_set_fallback("be_start");
+		return false;
+	}
+	st->active = true;
+	sboost_query_api_version(apps, st);
+	return true;
+}
+
+static bool
+sboost_be_resume(struct gchan *apps)
+{
+	uint8_t b[32];
+	uint32_t n = au_mgmt(b, AU_SG);
+	if (gpr_call(apps, APM_IID, APM_CMD_GRAPH_PREPARE_, b, n, 0xffffffffu, "sboost: PREPARE AU_SG") != 0) {
+		return false;
+	}
+	n = au_mgmt(b, AU_SG);
+	if (gpr_call(apps, APM_IID, APM_CMD_GRAPH_START_, b, n, 0xffffffffu, "sboost: START AU_SG") != 0) {
+		return false;
+	}
+	n = au_mgmt(b, AR_SG_SBOOST_VI);
+	if (gpr_call(apps, APM_IID, APM_CMD_GRAPH_PREPARE_, b, n, 0xffffffffu, "sboost: PREPARE AU_SG_VI") != 0) {
+		return false;
+	}
+	n = au_mgmt(b, AR_SG_SBOOST_VI);
+	if (gpr_call(apps, APM_IID, APM_CMD_GRAPH_START_, b, n, 0xffffffffu, "sboost: START AU_SG_VI") != 0) {
+		return false;
+	}
+	return true;
+}
+
+static bool
+sboost_be_stop(struct gchan *apps)
+{
+	uint8_t b[32];
+	uint32_t n = au_mgmt(b, AR_SG_SBOOST_VI);
+	bool ok1 = gpr_call(apps, APM_IID, APM_CMD_GRAPH_STOP_, b, n, 0xffffffffu, "sboost: STOP AU_SG_VI") == 0;
+	n = au_mgmt(b, AU_SG);
+	bool ok2 = gpr_call(apps, APM_IID, APM_CMD_GRAPH_STOP_, b, n, 0xffffffffu, "sboost: STOP AU_SG") == 0;
+	return ok1 && ok2;
+}
+
+static void
+sboost_close(struct gchan *apps)
+{
+	struct sboost_state *st = sb_st;
+	if (st == NULL) return;
+	uint8_t b[32];
+	if (st->vi_open) {
+		uint32_t n = au_mgmt(b, AR_SG_SBOOST_VI);
+		(void)gpr_call(apps, APM_IID, APM_CMD_GRAPH_CLOSE_, b, n, 0xffffffffu, "sboost: CLOSE AU_SG_VI");
+		st->vi_open = false;
+	}
+	if (st->rx_open) {
+		uint32_t n = au_mgmt(b, AU_SG);
+		(void)gpr_call(apps, APM_IID, APM_CMD_GRAPH_CLOSE_, b, n, 0xffffffffu, "sboost: CLOSE AU_SG");
+		st->rx_open = false;
+	}
+	st->active = false;
+}
+
 
 /* level C2 on its own: set up, map at the DSP, check, unmap, put back */
 static bool
@@ -9455,7 +10863,7 @@ amp_levels(unsigned d, const char *when, bool fix)
 		(void)PE_parse_boot_argn("iceamp_bias", &w, sizeof(w));
 		amp_bias_on = (w != 0u);
 	}
-	const uint32_t want_atten = amp_bias_on ? (a == 0x37u ? 14u : 0u) : 5u;
+	const uint32_t want_atten = (amp_bias_on && sboost_mode() < 2u) ? (a == 0x37u ? 14u : 0u) : 5u;
 	loud = read_ok && (((uint32_t)((g >> 5) & 0x1f) < want_atten) || (uint32_t)((v >> 8) & 0xff) > amp_dcvos);
 	stock = read_ok && lim_ok && (uint32_t)((v >> 8) & 0xff) == amp_dcvos && (uint32_t)((g >> 5) & 0x1f) == want_atten;
 	say_if(!stock || fix, "amp: levels %s: %s: 0x76 %#x (boost ceiling %#x; wanted %#x, stock 0xf0) 0x5f %#x (attenuation %d; target "
@@ -12760,6 +14168,7 @@ snd_service(struct gchan *apps)
 			}
 		}
 		g_pump();
+		sboost_aud_poll();
 		if (svc_shared()) {
 			svc_shared_poll(NULL);  /* laneD: the share's clients (the sensors) ride this loop while it runs */
 		}

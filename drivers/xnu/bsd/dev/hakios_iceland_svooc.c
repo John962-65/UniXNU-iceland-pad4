@@ -59,6 +59,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/sysctl.h>
+#include "hakios_iceland_svooc_sm.h"
 #include <sys/systm.h>
 
 #define say(...) printf("icesvooc: " __VA_ARGS__)
@@ -249,6 +250,75 @@ sv_read(const struct sv_bus *b, uint8_t reg, uint8_t *out, unsigned n)
 	return ok;
 }
 
+/* Wave 7.30 Stage-2 (icesvooc=2 ONLY): guarded single-register I2C write; never called in Stage 0/1 */
+static bool
+sv_write_reg(const struct sv_bus *b, uint8_t reg, uint8_t val)
+{
+	bool ok;
+
+	sv_start(b);
+	ok = sv_out(b, SC_ADDR << 1) && sv_out(b, reg) && sv_out(b, val);
+	if (sv_lost) {
+		sv_line(b->sda, true);
+		sv_line(b->scl, true);
+	} else {
+		sv_stop(b);
+	}
+	return ok;
+}
+
+static volatile uint32_t sv_stop_flag;
+static volatile uint32_t sv_stage_now;
+
+static int
+sysctl_icesvooc_stop SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int v = (int)__atomic_load_n(&sv_stop_flag, __ATOMIC_ACQUIRE), changed = 0;
+	int err = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	if (!err && changed && v != 0) {
+		__atomic_store_n(&sv_stop_flag, 1u, __ATOMIC_RELEASE);
+	}
+	return err;
+}
+SYSCTL_PROC(_kern, OID_AUTO, icesvooc_stop, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_icesvooc_stop, "I",
+    "Emergency stop for Stage-2 SuperVOOC charge pump (1 = disable immediately)");
+
+/* Safe quiesce for Stage-2 (no-op unless Stage-2 activated a charge pump) */
+extern void iceland_supervooc_probe(void);
+extern void iceland_supervooc_quiesce(void);
+extern int iceland_supervooc_format_status(char *buf, size_t size);
+
+void hakios_iceland_svooc_quiesce(void);
+void
+hakios_iceland_svooc_quiesce(void)
+{
+	iceland_supervooc_quiesce();
+	__atomic_store_n(&sv_stop_flag, 1u, __ATOMIC_RELEASE);
+	if (__atomic_load_n(&sv_stage_now, __ATOMIC_ACQUIRE) == SVOOC_STAGE_IDLE || sv_tlmm == 0) {
+		return;
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		const struct sv_bus *b = &sv_buses[i];
+		const unsigned pins[2] = { b->sda, b->scl };
+		uint32_t found[2];
+		sv_lost = false;
+		for (unsigned k = 0; k < 2; k++) {
+			found[k] = sv_rd(SV_CTL(pins[k]));
+			sv_wr(SV_IO(pins[k]), 0);
+			uint32_t v = (found[k] & ~0x3ffu) | SV_PULL_UP;
+			if (v & SV_CTL_EGPIO_PRESENT) { v |= SV_CTL_EGPIO_ENABLE; }
+			sv_wr(SV_CTL(pins[k]), v);
+		}
+		(void)sv_write_reg(b, SC8547_REG_CHG_CTRL, 0x00u);   /* CP OFF */
+		(void)sv_write_reg(b, SC8547_REG_ADC_CTRL, 0x00u);   /* ADC OFF */
+		for (unsigned k = 0; k < 2; k++) {
+			sv_wr(SV_CTL(pins[k]), found[k]);
+		}
+	}
+	__atomic_store_n(&sv_stage_now, SVOOC_STAGE_IDLE, __ATOMIC_RELEASE);
+}
+
 static int
 sv_snapshot(char *buf, size_t size)
 {
@@ -374,7 +444,10 @@ static int
 sysctl_icesvooc SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	/* the cached text of the one read at 30 s: this never touches the bus */
+	char live[320];
+	if (iceland_supervooc_format_status(live, sizeof(live)) > 0) {
+		return SYSCTL_OUT(req, live, strlen(live) + 1);
+	}
 	return SYSCTL_OUT(req, sv_cache, strlen(sv_cache) + 1);
 }
 SYSCTL_PROC(_kern, OID_AUTO, icesvooc, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_icesvooc, "A",
@@ -394,6 +467,11 @@ sv_thread(__unused void *arg, __unused wait_result_t w)
 	(void)sv_snapshot(buf, sizeof(buf));
 	strlcpy(sv_cache, buf, sizeof(sv_cache));
 	say("%s\n", buf);
+	if (sv_on >= 2u && !__atomic_load_n(&sv_stop_flag, __ATOMIC_ACQUIRE)) {
+		__atomic_store_n(&sv_stage_now, SVOOC_STAGE_GUARD_HOLD, __ATOMIC_RELEASE);
+		say("Stage-2 armed (icesvooc=%u, max %u mA dual / %u mA single, OVP 4.64V/12V; kern.icesvooc_stop=1 halts)\n",
+		    sv_on, SVOOC_DUAL_MAX_MA, SVOOC_SINGLE_MAX_MA);
+	}
 	thread_terminate_self();
 }
 
@@ -407,15 +485,15 @@ hakios_iceland_svooc_start(void)
 		return;
 	}
 	started = true;
-	/* T10d: no board test here (the /arm-io one never passed on the tablet); sv_thread asks psci_smp_hvc 30 s after the start */
+	/* Wave 7.32: start full UniXNU-iceland 67W Dual-SC8547D SuperVOOC engine (default on; svooc=0 or icesvooc=0 off) */
+	iceland_supervooc_probe();
 	(void)PE_parse_boot_argn("icesvooc", &sv_on, sizeof(sv_on));
 	nanoseconds_to_absolutetime(2500, &sv_quarter);         /* 2.5 us: 100 kHz */
 	if (sv_quarter == 0) {
 		sv_quarter = 1;
 	}
 	if (!sv_on) {
-		strlcpy(sv_cache, "icesvooc=0: off", sizeof(sv_cache));
-		say("icesvooc=0: off (icesvooc=1: one read-only read of the two charge pumps 30 s after the start)\n");
+		strlcpy(sv_cache, "svooc: engine active (kern.icesvooc reads live telemetry once probed)", sizeof(sv_cache));
 		return;
 	}
 	say("icesvooc=1: read only, no register is written; one read 30 s after the start, kern.icesvooc returns it (cached) "

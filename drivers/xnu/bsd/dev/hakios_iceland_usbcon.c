@@ -4659,3 +4659,43 @@ hakios_iceland_usbcon_quiesce(void)
 		    left, u.in_bytes, rd(DWC(DSTS)));
 	}
 }
+
+/* Wave 7.32 (UniXNU-iceland SuperVOOC bridge): RPMh USB/WCD939x rail vote + host/data state queries */
+extern int hakios_iceland_rpmh_vote(const char *name, int32_t mode, uint32_t uv, bool enable);
+int iceland_usb_power_get(void);
+bool iceland_usb_is_host(void);
+bool iceland_usb_data_active(void);
+
+int
+iceland_usb_power_get(void)
+{
+	static uint32_t usb_rails_voted;
+	if (__atomic_exchange_n(&usb_rails_voted, 1u, __ATOMIC_ACQ_REL) != 0u) {
+		return 0;
+	}
+	static const struct { const char *name; uint32_t uv; } rails[] = {
+		{ "L4F_E0",   880000u },
+		{ "L1D_E0",  1200000u },
+		{ "L3D_E0",   880000u },
+		{ "L15B_E0", 1800000u },
+		{ "L5B_E0",  3104000u },
+	};
+	int rc = 0;
+	for (unsigned i = 0; i < sizeof(rails) / sizeof(rails[0]); i++) {
+		int r = hakios_iceland_rpmh_vote(rails[i].name, 5, rails[i].uv, true);
+		if (r != 0) rc = r;
+	}
+	return rc;
+}
+
+bool
+iceland_usb_is_host(void)
+{
+	return h.in_host;
+}
+
+bool
+iceland_usb_data_active(void)
+{
+	return h.in_host || (u.configured != 0);
+}

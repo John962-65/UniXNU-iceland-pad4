@@ -4764,6 +4764,9 @@ struct gspace {
 	                                         * lost: contained (queue fence-only, new submits fence-only) */
 	uint8_t blk[SPACE_L3 / 8];              /* K07 (icesmmu_blk=1): by (iova - WINDOW_BASE) >> 21: an L2 block, no level-3 table */
 	uint32_t nblk;                          /* K07: how many */
+	uint32_t hangs;                         /* Wave 7.30 (yzddmr6 2ae812f9): hangs inside HangMemory (10 s) */
+	uint64_t hung_at;                       /* mach_absolute_time of last hang */
+	uint64_t hung_ib;                       /* offending IB queue base for per-queue isolation */
 };
 #if defined(XNU_TARGET_OS_OSX)
 /* (macOS: allocated in hakios_iceland_gpu_init; the collection's __DATA has no room) */
@@ -5633,6 +5636,7 @@ static uint32_t last_ib_dwords, last_ib_space = ~0u;
 struct rp_slot {
 	uint32_t fence, start, end, id;
 	uint64_t ttbr;
+	uint64_t ib0;                   /* Wave 7.30 (yzddmr6 2ae812f9): queue IB identifier */
 };
 static struct rp_slot *rp;
 static uint32_t *rp_words;
@@ -5801,6 +5805,7 @@ submit_ex(uint32_t id, const uint64_t *ib, const uint32_t *dwords, uint32_t n, u
 		r->end = ring_at;
 		r->id = id;
 		r->ttbr = s != NULL ? s->pa[0] : table_pa[0];
+		r->ib0 = (n > 0 && ib != NULL) ? (ib[0] & ~0xfffULL) : 0;
 	}
 	ring_kick();
 	stat_publish();                         /* KFP: `submitted` holds this fence before its caller has the number */
@@ -6426,8 +6431,8 @@ restart_replay(uint32_t from, uint32_t last, uint32_t *ran, uint32_t *bare, uint
 		struct gspace *s = r->id == SPACE_KERNEL ? NULL : space_get(r->id);
 		uint64_t ttbr = s != NULL ? s->pa[0] : table_pa[0];
 		uint32_t start = ring_at;
-		const bool held_here = restart_arg >= 3 && r->id != SPACE_KERNEL && s != NULL && s->lost &&
-		    ttbr == r->ttbr;      /* PEER1 1.3: its space is contained (and still the space it submitted on) */
+		const bool held_here = restart_arg >= 3 && r->id != SPACE_KERNEL && s != NULL && ttbr == r->ttbr &&
+		    (s->lost || (restart_arg == 4 && s->hung_ib != 0 && r->ib0 == s->hung_ib));
 
 		if (!words || r->fence != f || held_here ||
 		    (r->id != SPACE_KERNEL && (s == NULL || ttbr != r->ttbr))) {
@@ -6533,6 +6538,7 @@ gpu_restart(const char *why)
 	 * replay with the rest. A space that hangs again inside 2 s of its last skipped job is contained as =3 does (lost), so a
 	 * deterministic hang cannot loop. The kernel space is never contained.
 	 */
+	/* Wave 7.30 (yzddmr6 2ae812f9 / 4cd6dacb): per-queue hang isolation — keep sibling queues alive until MaxHangs=3 in 10 s */
 	if (restart_arg == 4 && hung != 0) {
 		const struct rp_slot *hs = &rp[hung % RP_SLOTS];
 
@@ -6541,10 +6547,16 @@ gpu_restart(const char *why)
 			struct gspace *cs = space_get(hs->id);
 
 			if (cs != NULL && cs->pa[0] == hs->ttbr && !cs->lost) {
-				uint64_t two_s;
+				uint64_t mem_abs;
 
-				nanoseconds_to_absolutetime(2 * NSEC_PER_SEC, &two_s);
-				if (k4_prev_id == hs->id + 1u && t0 - k4_prev_t < two_s) {
+				nanoseconds_to_absolutetime(10ULL * NSEC_PER_SEC, &mem_abs);
+				if (cs->hung_at == 0 || t0 - cs->hung_at > mem_abs) {
+					cs->hangs = 0;
+				}
+				cs->hung_at = t0;
+				cs->hangs++;
+				cs->hung_ib = hs->ib0;
+				if (cs->hangs >= 3u) {
 					cs->lost = 1;
 					cs->faults++;
 					culprit = hs->id;
@@ -7955,6 +7967,8 @@ static uint32_t dcvs_pct = 1, dcvs_faint, dcvs_ring;
 static uint32_t dcvs_yield;
 extern uint32_t hakios_iceland_pressure(void);           /* 0 .. 3, the higher of the die's and the shell's pressure */
 extern volatile uint32_t hakios_pm_lpm;                   /* G3 icepm_lpm (bsd/dev/hakios_iceland_cpu.c) */
+extern volatile uint32_t iceland_perf_mode;               /* W732 UniXNU-iceland ae02a6b: 0..3 */
+extern volatile uint32_t iceland_thermal_unlock;          /* W732 UniXNU-iceland ae02a6b: 0..1 */
 
 /*
  * w4-perf, boot-arg icegpu_thermal=1 (with icegpu_dcvs=1): the GPU had no thermal input at all -- DCVS followed the busy
@@ -8202,10 +8216,33 @@ hakios_iceland_gpu_fence_late(uint32_t target)
 }
 
 /* WS1: the clock DCVS last voted, in MHz (0 without DCVS), for the frame-time probe's "f:" line; read only */
+static volatile uint32_t gpu_live_busy_pct = 0u;
+static volatile uint32_t gpu_live_bw_lv = 0u;
+static volatile int32_t gpu_live_temp_deci = -1000;
+
 uint32_t
 hakios_iceland_gpu_cur_mhz(void)
 {
 	return dcvs_on && dcvs_cur < GX_MAX ? gpu_mhz[dcvs_cur] : 0;
+}
+
+void iceland_gpu_telemetry(uint32_t out[6]);
+void
+iceland_gpu_telemetry(uint32_t out[6])
+{
+	/* out: [0]=MHz [1]=MaxMHz [2]=BusyPct [3]=TempDeciC [4]=PerfLvl [5]=BwLvl */
+	uint32_t lv = dcvs_on && dcvs_cur < GX_MAX ? dcvs_cur : (fixed_speed < GX_MAX ? fixed_speed : 0);
+	uint32_t max_lv = dcvs_max > 0 && dcvs_max < GX_MAX ? dcvs_max : (n_gpu > 1 ? n_gpu - 1 : 0);
+	int32_t gt = __atomic_load_n(&gpu_live_temp_deci, __ATOMIC_RELAXED);
+	if (gt <= -1000) {
+		gt = hakios_iceland_tsens_group_deci(ICETSENS_GPU);
+	}
+	out[0] = lv < GX_MAX ? gpu_mhz[lv] : 0u;
+	out[1] = max_lv < GX_MAX && gpu_mhz[max_lv] > 0 ? gpu_mhz[max_lv] : 1200u;
+	out[2] = __atomic_load_n(&gpu_live_busy_pct, __ATOMIC_RELAXED);
+	out[3] = (uint32_t)gt;
+	out[4] = lv;
+	out[5] = __atomic_load_n(&gpu_live_bw_lv, __ATOMIC_RELAXED);
 }
 
 static uint64_t
@@ -8286,6 +8323,9 @@ dcvs_vote(uint32_t level)
 	vote_n++;
 	vote_us += ns / 1000;
 	vote_max_us = ns / 1000 > vote_max_us ? (uint32_t)(ns / 1000) : vote_max_us;
+	if (ok) {
+		__atomic_store_n(&gpu_live_bw_lv, vote[3], __ATOMIC_RELAXED);
+	}
 	return ok;
 }
 
@@ -8668,6 +8708,10 @@ dcvs_tick(void)
 	const bool slow_over = rest_slow && !slow;
 
 	rest_slow = slow;
+	{
+		uint64_t bp = ns > 0 ? (busy_ns * 100 / ns) : 0;
+		__atomic_store_n(&gpu_live_busy_pct, (uint32_t)(bp > 100 ? 100 : bp), __ATOMIC_RELAXED);
+	}
 	need = busy_ns * gpu_mhz[dcvs_cur] * 2 / ns;    /* MHz that would have kept the window 50 % busy */
 	dcvs_run_ns = busy_ns * 100 >= ns * 95 ? dcvs_run_ns + ns : 0;
 	want = dcvs_cur;
@@ -8719,6 +8763,9 @@ dcvs_tick(void)
 	if (dcvs_thermal != 0 && ++dcvs_tcheck >= (eld_dcvs8 ? 12u : 6u)) {
 		const int32_t temp = hakios_iceland_tsens_group_deci(ICETSENS_GPU);
 		const uint32_t before = dcvs_tcap;
+		if (temp > -1000) {
+			__atomic_store_n(&gpu_live_temp_deci, temp, __ATOMIC_RELAXED);
+		}
 
 		dcvs_tcheck = 0;
 		if (temp >= 1200) {
@@ -8849,7 +8896,8 @@ dcvs_tick(void)
 	}
 	/* w4-perf, icegpu_caps=1 (its block above): the pressure level's ceiling, on every vote of the tick as dcvs_tcap is;
 	 * each change of the level it holds the vote at is said once (at most 100 lines) */
-	if (dcvs_caps != 0) {
+	if (dcvs_caps != 0 && __atomic_load_n(&iceland_perf_mode, __ATOMIC_RELAXED) < 2u &&
+	    __atomic_load_n(&iceland_thermal_unlock, __ATOMIC_RELAXED) == 0u) {
 		uint32_t p = hakios_iceland_pressure();
 
 		if (p > 3) {
@@ -8867,8 +8915,10 @@ dcvs_tick(void)
 		}
 	}
 	/* G3 icepm_lpm: macOS Low Power Mode ceiling, as dcvs_tcap is: the load, the ui floor and the idle branch still decide below it; the ceiling is the ui floor's own level, so the floor stays satisfiable */
-	if (__atomic_load_n(&hakios_pm_lpm, __ATOMIC_RELAXED) != 0) {
-		const uint32_t l = dcvs_floor_level != 0 ? dcvs_floor_level : dcvs_level_for(726);
+	if (__atomic_load_n(&hakios_pm_lpm, __ATOMIC_RELAXED) != 0 ||
+	    __atomic_load_n(&iceland_perf_mode, __ATOMIC_RELAXED) == 0u) {
+		const uint32_t l = (__atomic_load_n(&iceland_perf_mode, __ATOMIC_RELAXED) == 0u)
+		    ? dcvs_level_for(646) : (dcvs_floor_level != 0 ? dcvs_floor_level : dcvs_level_for(726));
 
 		if (want > l) {
 			want = l;

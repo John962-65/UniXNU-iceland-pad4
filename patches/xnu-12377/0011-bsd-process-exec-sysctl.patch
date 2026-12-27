@@ -1145,7 +1145,7 @@ index a7b2742c197cf4e7cd7b742a8b65905b505b7e47..0fa3d4d191584c30327e231b9fb41936
  		os_atomic_inc(&kevtstat.kes_nomem, relaxed);
  		return ENOMEM;
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 8e5fe735ea72632c2374c521cf740e12abe9f413..790157b99bf8f468fa68dbe87eb898a0526b07bb 100644
+index 8e5fe735ea72632c2374c521cf740e12abe9f413..e16a76302770591f3c1b4acb4ea0643b85206419 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -327,6 +327,8 @@ __attribute__((noinline)) int __EXEC_WAITING_ON_TASKGATED_CODE_SIGNATURE_UPCALL_
@@ -1515,7 +1515,87 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..790157b99bf8f468fa68dbe87eb898a0
  		return EPERM;
  	}
  
-@@ -7736,6 +7976,348 @@ bad:
+@@ -7186,6 +7426,79 @@ exec_extract_strings(struct image_params *imgp)
+ 			}
+ 		}
+ 	}
++	/* Wave 7.30 (GuangYiDing #190 / 0082): controlled owner compat dylib injection (active only if dylib exists on disk) */
++#if XNU_TARGET_OS_OSX
++	{
++		static const struct {
++			const char *arg;
++			const char *path;
++			const char *insert;
++			const char *alt_insert;
++		} kCompatRules[] = {
++			{ "music-bridge", "/System/Applications/Music.app/Contents/MacOS/Music",
++			  "DYLD_INSERT_LIBRARIES=/private/var/ngpu/lib/libunixnu_music_bridge.dylib",
++			  "DYLD_INSERT_LIBRARIES=/usr/lib/libunixnu_music_bridge.dylib" },
++			{ "ids-compat", "/System/Library/PrivateFrameworks/IDS.framework/identityservicesd.app/Contents/MacOS/identityservicesd",
++			  "DYLD_INSERT_LIBRARIES=/private/var/ngpu/lib/libunixnu_ids_compat.dylib",
++			  "DYLD_INSERT_LIBRARIES=/usr/lib/libunixnu_ids_compat.dylib" },
++			{ "airdrop-compat", "/usr/libexec/rapportd",
++			  "DYLD_INSERT_LIBRARIES=/private/var/ngpu/lib/libunixnu_airdrop_compat.dylib",
++			  "DYLD_INSERT_LIBRARIES=/usr/lib/libunixnu_airdrop_compat.dylib" },
++		};
++		const char *exec_path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
++		const char *want_insert = NULL;
++		const char *alt_insert = NULL;
++		for (size_t i = 0; i < sizeof(kCompatRules) / sizeof(kCompatRules[0]); i++) {
++			if (strcmp(exec_path, kCompatRules[i].path) == 0) {
++				int v = 1;
++				(void)PE_parse_boot_argn(kCompatRules[i].arg, &v, sizeof(v));
++				if (v != 0) {
++					want_insert = kCompatRules[i].insert;
++					alt_insert = kCompatRules[i].alt_insert;
++				}
++				break;
++			}
++		}
++		if (want_insert != NULL && alt_insert != NULL) {
++			vnode_t probe_vp = NULLVP;
++			const size_t klen = sizeof("DYLD_INSERT_LIBRARIES=") - 1;
++			if (vnode_lookup(want_insert + klen, 0, &probe_vp, imgp->ip_vfs_context) == 0) {
++				vnode_put(probe_vp);
++			} else {
++				want_insert = alt_insert;
++			}
++		}
++		if (want_insert != NULL) {
++			const size_t key_len = sizeof("DYLD_INSERT_LIBRARIES=") - 1;
++			bool has_insert = false;
++			for (const char *cur_e = imgp->ip_endargv; cur_e < imgp->ip_strendp;) {
++				size_t slen = strlen(cur_e);
++				if (strncmp(cur_e, want_insert, key_len) == 0) {
++					has_insert = true;
++					break;
++				}
++				cur_e += slen + 1;
++			}
++			vnode_t dvp = NULLVP;
++			if (!has_insert && vnode_lookup(want_insert + key_len, 0, &dvp, imgp->ip_vfs_context) == 0) {
++				bool is_reg = vnode_isreg(dvp);
++				vnode_put(dvp);
++				if (is_reg) {
++					error = exec_add_user_string(imgp, CAST_USER_ADDR_T(want_insert), UIO_SYSSPACE, TRUE);
++					if (error) {
++						goto bad;
++					}
++					if (imgp->ip_argspace < new_ptr_size) {
++						error = E2BIG;
++						goto bad;
++					}
++					imgp->ip_argspace -= new_ptr_size;
++					imgp->ip_envc++;
++				}
++			}
++		}
++	}
++#endif
+ 	/* one more variable for the programs that get our library inside them (see exec_inject_env) */
+ 	if (exec_inject_env(imgp, inject_env, sizeof(inject_env))) {
+ 		{
+@@ -7736,6 +8049,348 @@ bad:
   *	vnode_getattr:???
   *	vnode_authorize:???
   */
@@ -1864,7 +1944,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..790157b99bf8f468fa68dbe87eb898a0
  static int
  exec_check_permissions(struct image_params *imgp)
  {
-@@ -7749,6 +8331,9 @@ exec_check_permissions(struct image_params *imgp)
+@@ -7749,6 +8404,9 @@ exec_check_permissions(struct image_params *imgp)
  	if (!vnode_isreg(vp)) {
  		return EACCES;
  	}
@@ -1874,10 +1954,12 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..790157b99bf8f468fa68dbe87eb898a0
  
  	/* Get the file attributes that we will be using here and elsewhere */
  	VATTR_INIT(vap);
-@@ -8294,39 +8879,3549 @@ create_unix_stack(vm_map_t map, load_result_t* load_result,
+@@ -8294,48 +8952,3572 @@ create_unix_stack(vm_map_t map, load_result_t* load_result,
   *		word width of the kernel. Once the self-exec completes, the
   *		initproc might be different.
   */
+-static int
+-load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
 +#if defined(XNU_OWNER_CACHE_MOUNT) && XNU_OWNER_CACHE_MOUNT
 +#if !DEVELOPMENT && !DEBUG
 +#error The offline owner cache mount is a development instrument
@@ -1907,10 +1989,45 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..790157b99bf8f468fa68dbe87eb898a0
 +void native_owner_cache_checkpoint(int, int);
 +__attribute__((noinline)) void
 +native_owner_cache_checkpoint(int status, int authorized)
-+{
+ {
+-	int retval[2];
+-	int error;
+-	struct execve_args init_exec_args;
+-	user_addr_t argv0 = USER_ADDR_NULL, argv1 = USER_ADDR_NULL;
+-
+-	/*
+-	 * Validate inputs and pre-conditions
+-	 */
+-	assert(p);
+-	assert(scratch_addr);
+-	assert(path);
+-
+-	/*
+-	 * Copy out program name.
+-	 */
+-	size_t path_length = strlen(path) + 1;
+-	argv0 = scratch_addr;
+-	error = copyout(path, argv0, path_length);
+-	if (error) {
+-		return error;
+-	}
+-
+-	scratch_addr = USER_ADDR_ALIGN(scratch_addr + path_length, sizeof(user_addr_t));
+-
+-	/*
+-	 * Put out first (and only) argument, similarly.
+-	 * Assumes everything fits in a page as allocated above.
+-	 */
+-	if (boothowto & RB_SINGLE) {
+-		const char *init_args = "-s";
+-		size_t init_args_length = strlen(init_args) + 1;
 +	__asm__ volatile("" : : "r"(status), "r"(authorized) : "memory");
 +}
-+
+ 
+-		argv1 = scratch_addr;
+-		error = copyout(init_args, argv1, init_args_length);
+-		if (error) {
+-			return error;
 +/*
 + * The SystemOS volume is the APFS volume of a verified window of its own. IOKit's matching threads publish its IOMedia and
 + * the BSD node; nothing in bsd_init waits for them (IOFindBSDRoot waits for the root volume only), and
@@ -1921,14 +2038,9 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..790157b99bf8f468fa68dbe87eb898a0
 + * owner-volume-wait ms (default 30000; 0 = the one look, as before), and the log names the wait. A volume that never comes
 + * still ends in the caller's panic.
 + */
- static int
--load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
++static int
 +native_owner_volume_device_wait(const char *name, const char *uuid, dev_t *device, char *path, size_t size)
- {
--	int retval[2];
--	int error;
--	struct execve_args init_exec_args;
--	user_addr_t argv0 = USER_ADDR_NULL, argv1 = USER_ADDR_NULL;
++{
 +	extern void IOSleep(unsigned int);
 +	uint32_t limit_ms = 30000, looks = 1;
 +	uint64_t start = mach_absolute_time(), waited_ns = 0;
@@ -1939,7 +2051,9 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..790157b99bf8f468fa68dbe87eb898a0
 +			printf("offline owner: the %s volume %s did not come in %llu ms (%u looks)\n", name, uuid,
 +			    waited_ns / NSEC_PER_MSEC, looks);
 +			return 0;
-+		}
+ 		}
+-
+-		scratch_addr = USER_ADDR_ALIGN(scratch_addr + init_args_length, sizeof(user_addr_t));
 +		if (looks == 1) {
 +			printf("offline owner: waiting for the %s volume %s (not published yet; at most %u ms)\n", name, uuid,
 +			    limit_ms);
@@ -1954,13 +2068,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..790157b99bf8f468fa68dbe87eb898a0
 +	}
 +	return 1;
 +}
- 
--	/*
--	 * Validate inputs and pre-conditions
--	 */
--	assert(p);
--	assert(scratch_addr);
--	assert(path);
++
 +static int
 +native_owner_cache_prepare(proc_t p, user_addr_t scratch, user_addr_t *envp)
 +{
@@ -2091,13 +2199,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..790157b99bf8f468fa68dbe87eb898a0
 +	return error;
 +}
 +#endif
- 
--	/*
--	 * Copy out program name.
--	 */
--	size_t path_length = strlen(path) + 1;
--	argv0 = scratch_addr;
--	error = copyout(path, argv0, path_length);
++
 +#if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
 +#if !defined(XNU_OWNER_BOOT_MANIFEST) || !XNU_OWNER_BOOT_MANIFEST
 +#error Scratch Data mounting requires the authenticated original OS startup path
@@ -2139,20 +2241,10 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..790157b99bf8f468fa68dbe87eb898a0
 +	int error;
 +	*stage = 1;
 +	error = vnode_lookup(source, 0, &probe, vfs_context_current());
- 	if (error) {
--		return error;
++	if (error) {
 +		*status = error;
 +		return;
- 	}
--
--	scratch_addr = USER_ADDR_ALIGN(scratch_addr + path_length, sizeof(user_addr_t));
--
--	/*
--	 * Put out first (and only) argument, similarly.
--	 * Assumes everything fits in a page as allocated above.
--	 */
--	if (boothowto & RB_SINGLE) {
--		const char *init_args = "-s";
++	}
 +	vnode_put(probe);
 +	probe = NULLVP;
 +	*stage = 2;
@@ -2240,6 +2332,8 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..790157b99bf8f468fa68dbe87eb898a0
 +volatile int native_gpu_addon_error = 0;
 +/* bt4: members under bt4/ in THIS boot's addon (native_owner_macos_addon_sbin shows bt4/sbin and bt4/lib only then) */
 +static int native_gpu_addon_bt4 = 0;
++/* Wave 7.30 (juniorWee 0134): members under video/ in THIS boot's addon (mounted read-only over /System/Library/Video/Plug-Ins) */
++static int native_gpu_addon_video = 0;
 +/*
 + * NMP2 (6 Dec; NMWAY items 1, 2c, 5a): the NativeMetal plug-in THIS boot's addon carries, from its member names (read by
 + * AGXAccelerator.cpp agx_nm_route: the image decides who draws, as UniXNU's gpu_backend): -1 no addon read yet, 0 none (an
@@ -2590,6 +2684,9 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..790157b99bf8f468fa68dbe87eb898a0
 +		}
 +		bt4 += !strncmp(name, "bt4/", 4);
 +		/* NMP2: 1 NMAdrenoMetal's executable, 2 NativeAdrenoMetal's, 4 the Vulkan library beside it (AdrenoMetal) */
++		if (!strncmp(name, "video/", sizeof("video/") - 1)) {
++			native_gpu_addon_video = 1;
++		}
 +		nm_bin |= !strcmp(name, "GPUBundles/NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal") ? 1 :
 +		    !strcmp(name, "GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal") ? 2 :
 +		    !strcmp(name, "GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib") ? 4 : 0;
@@ -4098,9 +4195,14 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..790157b99bf8f468fa68dbe87eb898a0
 +static void
 +native_owner_macos_addon_sbin(proc_t p, user_addr_t scratch)
 +{
-+	static const char *const binds[][2] = {{"/private/var/ngpu/lib", "/usr/lib"}, {"/private/var/ngpu/sbin", "/usr/sbin"}};
++	static const char video_src[] = "/private/var/ngpu/video";
++	static const char *const binds[][2] = {
++		{"/private/var/ngpu/lib", "/usr/lib"},
++		{"/private/var/ngpu/sbin", "/usr/sbin"},
++		{video_src, "/System/Library/Video/Plug-Ins"},
++	};
 +	static const char *const t0[] = {"/private/var/ngpu/bt4/lib", "/private/var/ngpu/bt4/sbin"};
-+	uint32_t persona = 0;
++	uint32_t persona = 0, video_plugin = 1;
 +	int status = 0;
 +	/* laneD: not built in; on with the BT kit (icebt4=1 or iceld=..1..); icebt_t0=<n> on the line still wins */
 +	if (PE_parse_boot_argn("icebt4", &persona, sizeof(persona))) {
@@ -4109,11 +4211,15 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..790157b99bf8f468fa68dbe87eb898a0
 +		persona = PE_iceland_laned('1') ? 1 : 0;
 +	}
 +	(void)PE_parse_boot_argn("icebt_t0", &persona, sizeof(persona));
++	(void)PE_parse_boot_argn("icevideo_plugin", &video_plugin, sizeof(video_plugin));
 +	for (size_t i = 0; i < sizeof(binds) / sizeof(binds[0]); ++i) {
 +		vnode_t directory = NULLVP;
 +		const char *source = binds[i][0];
 +		int error;
-+		if (persona == 1 && native_gpu_addon_bt4 > 0 && !vnode_lookup(t0[i], 0, &directory, vfs_context_current())) {
++		if (source == video_src && (!video_plugin || !native_gpu_addon_video)) {
++			continue;
++		}
++		if (i < 2 && persona == 1 && native_gpu_addon_bt4 > 0 && !vnode_lookup(t0[i], 0, &directory, vfs_context_current())) {
 +			vnode_put(directory);
 +			source = t0[i];
 +		}
@@ -5448,10 +5554,19 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..790157b99bf8f468fa68dbe87eb898a0
 +	 */
 +	if (boothowto & RB_SINGLE) {
 +		const char *init_args = "-s";
- 		size_t init_args_length = strlen(init_args) + 1;
++		size_t init_args_length = strlen(init_args) + 1;
++
++		argv1 = scratch_addr;
++		error = copyout(init_args, argv1, init_args_length);
++		if (error) {
++			return error;
++		}
++
++		scratch_addr = USER_ADDR_ALIGN(scratch_addr + init_args_length, sizeof(user_addr_t));
+ 	}
  
- 		argv1 = scratch_addr;
-@@ -8367,7 +12462,7 @@ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
+ 	if (proc_is64bit(p)) {
+@@ -8367,7 +12549,7 @@ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
  	 */
  	init_exec_args.fname = argv0;
  	init_exec_args.argp = scratch_addr;
@@ -5460,7 +5575,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..790157b99bf8f468fa68dbe87eb898a0
  
  	/*
  	 * So that init task is set with uid,gid 0 token
-@@ -8435,6 +12530,20 @@ load_init_program(proc_t p)
+@@ -8435,6 +12617,20 @@ load_init_program(proc_t p)
  
  	(void) mach_vm_allocate_kernel(map, &scratch_addr, map_page_size,
  	    VM_MAP_KERNEL_FLAGS_ANYWHERE());
@@ -5481,7 +5596,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..790157b99bf8f468fa68dbe87eb898a0
  #if CONFIG_MEMORYSTATUS
  	(void) memorystatus_init_at_boot_snapshot();
  #endif /* CONFIG_MEMORYSTATUS */
-@@ -8449,7 +12558,7 @@ load_init_program(proc_t p)
+@@ -8449,7 +12645,7 @@ load_init_program(proc_t p)
  
  		if (is_release_suffix) {
  			printf("load_init_program: attempting to load /sbin/launchd\n");
@@ -5490,7 +5605,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..790157b99bf8f468fa68dbe87eb898a0
  			if (!error) {
  				return;
  			}
-@@ -8460,7 +12569,7 @@ load_init_program(proc_t p)
+@@ -8460,7 +12656,7 @@ load_init_program(proc_t p)
  			strlcat(launchd_path, launchd_suffix, sizeof(launchd_path));
  
  			printf("load_init_program: attempting to load %s\n", launchd_path);
@@ -5499,7 +5614,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..790157b99bf8f468fa68dbe87eb898a0
  			if (!error) {
  				return;
  			} else if (error != ENOENT) {
-@@ -8473,7 +12582,7 @@ load_init_program(proc_t p)
+@@ -8473,7 +12669,7 @@ load_init_program(proc_t p)
  	error = ENOENT;
  	for (i = 0; i < sizeof(init_programs) / sizeof(init_programs[0]); i++) {
  		printf("load_init_program: attempting to load %s\n", init_programs[i]);
@@ -5508,7 +5623,7 @@ index 8e5fe735ea72632c2374c521cf740e12abe9f413..790157b99bf8f468fa68dbe87eb898a0
  		if (!error) {
  			return;
  		} else if (error != ENOENT) {
-@@ -8821,6 +12930,41 @@ cdhash_to_string(char str[CS_CDHASH_STRING_SIZE], uint8_t const * const cdhash)
+@@ -8821,6 +13017,41 @@ cdhash_to_string(char str[CS_CDHASH_STRING_SIZE], uint8_t const * const cdhash)
  	str[CS_CDHASH_STRING_SIZE - 1] = 0;
  }
  
@@ -6366,7 +6481,7 @@ index dfb3a45064614be24b7fed96d0a05e0dbdb36d41..4d8b2522f7324c8e74cf6d9e5da7f46c
  	kqworkloop_check_limit_exceeded(fdp);
  
 diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
-index 433e88abf5113a939e69adf87cb3936fd1c11a2f..8f6625ad253395be9c5c83382f5eb57828020492 100644
+index 433e88abf5113a939e69adf87cb3936fd1c11a2f..b7b80ef3e094fe815e8dc293c69879dc86fb954d 100644
 --- a/bsd/kern/kern_shutdown.c
 +++ b/bsd/kern/kern_shutdown.c
 @@ -181,6 +181,10 @@ extern lck_mtx_t vm_swap_data_lock;
@@ -6415,8 +6530,8 @@ index 433e88abf5113a939e69adf87cb3936fd1c11a2f..8f6625ad253395be9c5c83382f5eb578
  	while (vm_swapfile_create_thread_running || vm_swapfile_gc_thread_running) {
 +#if XNU_TARGET_OS_OSX && defined(__arm64__)
 +		if (rb_swap == 1) {
-+			if (rb_tries == 10) {
-+				printf("reboot_kernel: swapfile work still running after 10 s (create thread %d, gc thread %d): the "
++			if (rb_tries == 5) {
++				printf("reboot_kernel: swapfile work still running after 5 s (create thread %d, gc thread %d): the "
 +				    "restart goes on (icerb_swap)\n", vm_swapfile_create_thread_running, vm_swapfile_gc_thread_running);
 +				break;
 +			}
@@ -6621,7 +6736,7 @@ index 94a949b572cc652d4dbc66e8987d3dad7e816564..d0a6647b90eb89a41327c5c11fa174d9
 +    0, 0, sysctl_boot_payload_memory, "A", "memory of the loader's image by piece, and what was given back");
 +#endif /* defined(__arm64__) */
 diff --git a/bsd/kern/mach_loader.c b/bsd/kern/mach_loader.c
-index 2c16ff7a476deb6499fb97bd99e61622e2d8598a..65f50ca69d285704eab191196f77b525bcdfa98d 100644
+index 2c16ff7a476deb6499fb97bd99e61622e2d8598a..19a7348129d34d1705873d78041f11c90cba336c 100644
 --- a/bsd/kern/mach_loader.c
 +++ b/bsd/kern/mach_loader.c
 @@ -588,6 +588,26 @@ const int fourk_binary_compatibility_unsafe = TRUE;
@@ -6688,7 +6803,7 @@ index 2c16ff7a476deb6499fb97bd99e61622e2d8598a..65f50ca69d285704eab191196f77b525
  	int vm_map_pageshift = PAGE_SHIFT;
  #if defined(__arm64__)
  	if (result->is_64bit_addr) {
-+#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__ && !defined(ICELAND_VM16K)
 +		vm_map_pageshift = FOURK_PAGE_SHIFT;
 +#else
  		/* enforce 16KB alignment of VM map entries */
@@ -7583,7 +7698,7 @@ index c08a74c6db77561e0c6f37b82f3efea71c87b673..50c319433c0aa6b04e71f325dae72b69
  #else
  435     AUE_NULL        ALL     { int nosys(void); }
 diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
-index baefe958d775315c9745c7174fa1fcb787681c97..60de22b0c8f254c1c12f60b07b2c125af13a8acf 100644
+index baefe958d775315c9745c7174fa1fcb787681c97..cf428b8a4d6ce26fc62b78282a47803ec5f01b68 100644
 --- a/bsd/kern/ubc_subr.c
 +++ b/bsd/kern/ubc_subr.c
 @@ -67,6 +67,9 @@
@@ -7596,11 +7711,14 @@ index baefe958d775315c9745c7174fa1fcb787681c97..60de22b0c8f254c1c12f60b07b2c125a
  #include <vm/pmap.h>
  #include <vm/vm_pageout.h>
  #include <vm/vm_map.h>
-@@ -103,6 +106,13 @@ static void ubc_cs_free(struct ubc_info *uip);
+@@ -103,6 +106,16 @@ static void ubc_cs_free(struct ubc_info *uip);
  
  static boolean_t ubc_cs_supports_multilevel_hash(struct cs_blob *blob);
  static kern_return_t ubc_cs_convert_to_multilevel_hash(struct cs_blob *blob);
 +#if defined(XNU_NATIVE_CS_HASH_CACHE) && XNU_NATIVE_CS_HASH_CACHE
++#if defined(ICELAND_VM16K) && ICELAND_VM16K
++#error "Disable XNU_NATIVE_CS_HASH_CACHE for Iceland VM16K"
++#endif
 +static int cs_native4k_prepare(vnode_t vp, struct cs_blob *blob);
 +static int cs_native4k_prepare_measured(vnode_t vp, struct cs_blob *blob, bool image_activation);
 +static void cs_native4k_forget(struct cs_blob *blob);
@@ -7610,7 +7728,7 @@ index baefe958d775315c9745c7174fa1fcb787681c97..60de22b0c8f254c1c12f60b07b2c125a
  
  ZONE_DEFINE_TYPE(ubc_info_zone, "ubc_info zone", struct ubc_info,
      ZC_ZFREE_CLEARMEM);
-@@ -218,6 +228,385 @@ union cs_hash_union {
+@@ -218,6 +231,385 @@ union cs_hash_union {
  	SHA384_CTX              sha384ctx;
  };
  
@@ -7996,7 +8114,7 @@ index baefe958d775315c9745c7174fa1fcb787681c97..60de22b0c8f254c1c12f60b07b2c125a
  
  /*
   * Choose among different hash algorithms.
-@@ -366,7 +755,11 @@ cs_validate_codedirectory(const CS_CodeDirectory *cd, size_t length)
+@@ -366,7 +758,11 @@ cs_validate_codedirectory(const CS_CodeDirectory *cd, size_t length)
  	if (ntohl(cd->magic) != CSMAGIC_CODEDIRECTORY) {
  		return EBADEXEC;
  	}
@@ -8009,7 +8127,7 @@ index baefe958d775315c9745c7174fa1fcb787681c97..60de22b0c8f254c1c12f60b07b2c125a
  		printf("disallowing unsupported code signature page shift: %u\n", cd->pageSize);
  		return EBADEXEC;
  	}
-@@ -3157,8 +3550,11 @@ ubc_cs_blob_allocate(
+@@ -3157,8 +3553,11 @@ ubc_cs_blob_allocate(
  			Z_WAITOK | Z_ZERO,
  			VM_KERN_MEMORY_SECURITY);
  
@@ -8023,7 +8141,7 @@ index baefe958d775315c9745c7174fa1fcb787681c97..60de22b0c8f254c1c12f60b07b2c125a
  	}
  
  	if (kr == KERN_SUCCESS) {
-@@ -3954,6 +4350,21 @@ ubc_cs_convert_to_multilevel_hash(struct cs_blob *blob)
+@@ -3954,6 +4353,21 @@ ubc_cs_convert_to_multilevel_hash(struct cs_blob *blob)
  static void
  cs_blob_cleanup(struct cs_blob *blob)
  {
@@ -8045,7 +8163,7 @@ index baefe958d775315c9745c7174fa1fcb787681c97..60de22b0c8f254c1c12f60b07b2c125a
  	/*
  	 * hakios: an entitlements object that is no kernel address (seen with the whole iOS 26 system
  	 * read from the phone's storage: 0x0031e7c000000000, 0x0014980000000000 -- the vnode laundry
-@@ -4989,6 +5400,14 @@ ubc_cs_blob_add(
+@@ -4989,6 +5403,14 @@ ubc_cs_blob_add(
  		goto out;
  	}
  
@@ -8060,7 +8178,7 @@ index baefe958d775315c9745c7174fa1fcb787681c97..60de22b0c8f254c1c12f60b07b2c125a
  	/*
  	 * The vnode_lock, linked list traversal, and marking of the memory object as
  	 * signed can all be blocking operations. Compute a PAC over the tmp_blob.
-@@ -5856,85 +6275,1059 @@ ubc_get_cs_mtime(
+@@ -5856,84 +6278,1058 @@ ubc_get_cs_mtime(
  
  unsigned long cs_validate_page_no_hash = 0;
  unsigned long cs_validate_page_bad_hash = 0;
@@ -8351,7 +8469,6 @@ index baefe958d775315c9745c7174fa1fcb787681c97..60de22b0c8f254c1c12f60b07b2c125a
  
 -	if (found_hash == FALSE) {
 -		/*
--		 * We can't verify this page because there is no signature
 +	struct cs_native4k_pass pass = {
 +		.vp = vp, .blob = blob, .cd = cd, .md = md, .storage = storage, .limit = limit,
 +		/* Executables are faulted in right after their signature is added and stay cached. */
@@ -9180,11 +9297,10 @@ index baefe958d775315c9745c7174fa1fcb787681c97..60de22b0c8f254c1c12f60b07b2c125a
 +
 +	if (found_hash == FALSE) {
 +		/*
-+		 * We can't verify this page because there is no signature
+ 		 * We can't verify this page because there is no signature
  		 * for it (yet).  It's possible that this part of the object
  		 * is not signed, or that signatures for that part have not
- 		 * been loaded yet.
-@@ -5952,7 +7345,7 @@ cs_validate_hash(
+@@ -5952,7 +7348,7 @@ cs_validate_hash(
  	} else {
  		*tainted = 0;
  
@@ -9193,7 +9309,7 @@ index baefe958d775315c9745c7174fa1fcb787681c97..60de22b0c8f254c1c12f60b07b2c125a
  		*bytes_processed = size;
  
  		const uint32_t *asha1, *esha1;
-@@ -5982,7 +7375,7 @@ cs_validate_hash(
+@@ -5982,7 +7378,7 @@ cs_validate_hash(
  				partial_data = partial_data + partial_size;
  				i += partial_size;
  			}
@@ -9202,7 +9318,7 @@ index baefe958d775315c9745c7174fa1fcb787681c97..60de22b0c8f254c1c12f60b07b2c125a
  			hashtype->cs_update(&mdctx, data, size);
  		}
  		hashtype->cs_final(actual_hash, &mdctx);
-@@ -5990,7 +7383,10 @@ cs_validate_hash(
+@@ -5990,7 +7386,10 @@ cs_validate_hash(
  		asha1 = (const uint32_t *) actual_hash;
  		esha1 = (const uint32_t *) expected_hash;
  
@@ -9214,7 +9330,7 @@ index baefe958d775315c9745c7174fa1fcb787681c97..60de22b0c8f254c1c12f60b07b2c125a
  			if (cs_debug) {
  				printf("CODE SIGNING: cs_validate_page: "
  				    "mobj %p off 0x%llx size 0x%lx: "
-@@ -6018,6 +7414,363 @@ cs_validate_hash(
+@@ -6018,6 +7417,363 @@ cs_validate_hash(
  	return validated;
  }
  
@@ -9578,7 +9694,7 @@ index baefe958d775315c9745c7174fa1fcb787681c97..60de22b0c8f254c1c12f60b07b2c125a
  boolean_t
  cs_validate_range(
  	struct vnode    *vp,
-@@ -6070,13 +7823,20 @@ cs_validate_range(
+@@ -6070,13 +7826,20 @@ cs_validate_range(
  		boolean_t subrange_validated;
  		vm_size_t bytes_processed = 0;
  
@@ -9600,7 +9716,7 @@ index baefe958d775315c9745c7174fa1fcb787681c97..60de22b0c8f254c1c12f60b07b2c125a
  		*tainted |= subrange_tainted;
  
  		if (bytes_processed == 0) {
-@@ -6150,7 +7910,7 @@ cs_validate_page(
+@@ -6150,7 +7913,7 @@ cs_validate_page(
  		vm_size_t bytes_processed = 0;
  		int sub_bit;
  

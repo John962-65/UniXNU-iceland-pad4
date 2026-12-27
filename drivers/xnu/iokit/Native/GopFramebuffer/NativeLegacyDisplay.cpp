@@ -149,6 +149,24 @@ extern "C" bool hakios_iceland_dpu_cursor_arm(void);
 extern "C" uint32_t hakios_iceland_dpu_cursor_map(const uint64_t *pages,unsigned count);
 extern "C" bool hakios_iceland_dpu_cursor_put(uint32_t iova,uint32_t stride,uint32_t sx,uint32_t sy,uint32_t w,uint32_t h,int32_t x,int32_t y);
 extern "C" void hakios_iceland_dpu_cursor_hide(void);
+extern "C" void hakios_iceland_dpu_pcc_set_matrix(const uint64_t raw9[9], uint32_t fn);
+extern "C" void hakios_iceland_dpu_pcc_set_gamma(const uint32_t *words);
+// Wave 7.33: SM8850P DPU 13.0 Live 60/90/120/144 Hz DFPS + 4-Layer HW Overlays
+struct IcelandDpuOvReq {
+    uint32_t iova,stride,src_x,src_y,dst_x,dst_y,width,height;
+    uint8_t opaque_rgb,pad[3];
+};
+extern "C" uint32_t iceland_dpu_dfps_hz(void);
+extern "C" int iceland_dpu_dfps_set(uint32_t hz);
+extern "C" bool iceland_dpu_ov_ready(void);
+extern "C" uint32_t iceland_dpu_ov_max_layers(void);
+extern "C" uint32_t iceland_dpu_ov_map(unsigned slot,const uint64_t *pages,unsigned count);
+extern "C" bool iceland_dpu_ov_can_plan(const struct IcelandDpuOvReq *reqs,unsigned count);
+extern "C" bool iceland_dpu_ov_stage_scene(const struct IcelandDpuOvReq *reqs,unsigned count);
+extern "C" bool iceland_dpu_ov_disable(bool flush_now);
+extern "C" bool iceland_dpu_ov_commit_only(void);
+extern "C" int iceland_dpu_ov_enable_get(void);
+
 extern "C" uint32_t hakios_iceland_dpu_panel_iova(void);
 // CHK D2 (bsd/dev/hakios_iceland_dpu.c): icegop_latch2=1, latched = the flush bits clear and both DSI links' frame counters moved
 extern "C" bool hakios_iceland_dpu_latched2(void);
@@ -2314,6 +2332,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         native_legacy_direct[5]=native_legacy_direct[5]+us;
         shownSlot=pendingSlot;pendingSlot=-1;
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+        ovRetirePending();
+#endif
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
         scanNote(-1);                                                        // K19 icefb_latch: the buffer before it is released
 #endif
         stat(10);note(5,shownSlot,latchRequest);
@@ -2336,6 +2357,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     void directToBoot(bool stays=false) {
         if(!directOn || directBoot)return;
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+        if(ovMultiLayer && ovState && ovState->active){(void)iceland_dpu_ov_disable(false);ovState->active=false;for(unsigned e=0;e<kOvMaxLayers;++e){ovState->activeLayer[e]=false;ovState->shownSlot[e]=-1;ovState->pendingSlot[e]=-1;}}
         hakios_iceland_dpu_trace_next(0,0);                                  // gains2: icedtr (the panel memory)
         if(hakios_iceland_dpu_fix())retiringSlot=shownSlot;                  // gains2: icedtr_fix=1
         flip(hakios_iceland_dpu_panel_iova(),directPanelStride);
@@ -2804,7 +2826,20 @@ public:
 #endif
         startVsync();startDirect();startCopyFence();
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
-        if(directOn && !fake && curWord() && hakios_iceland_dpu_cursor_arm()){curArmed=true;curPublish();}   // S12-006
+        ovMultiLayer=false;ovState=nullptr;
+        if(directOn && !fake && iceland_dpu_ov_ready()) {
+            ovState=static_cast<OvState *>(IOMallocZeroData(sizeof(OvState)));
+            if(ovState) {
+                ovResetState();
+                uint32_t dpuLayers=iceland_dpu_ov_max_layers();
+                if(dpuLayers>=2u) {
+                    if(dpuLayers>4u)dpuLayers=4u;
+                    ovMultiLayer=true;ovState->maxLayers=dpuLayers;
+                    publishMultiLayers(dpuLayers);
+                }
+            }
+        }
+        if(!ovMultiLayer && directOn && !fake && curWord() && hakios_iceland_dpu_cursor_arm()){curArmed=true;curPublish();}   // S12-006
 #endif
         hakios_ft_start();          // FT1: iceft=1 (nothing without the word)
         ftOn=hakios_ft_on();        // FPS1: the anchors are asked for only with iceft=1
@@ -3148,6 +3183,53 @@ public:
         if(!request || !isValidated(request)){stat(4);return;}
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
         qoLook(request);                // S16-K1 LF-05 icedisp_qorder: the queue's order, counted (read only)
+        if(ovMultiLayer && ovState && !fake && directOn && !latchRequest) {
+            uint32_t reqMask=0;memcpy(&reqMask,reinterpret_cast<const unsigned char *>(request)+kRequestMasks,4);
+            if((reqMask&1u)==0u && (reqMask&0xeu)!=0u) {
+                uint32_t ow=0,oh=0;getDisplayDimensions(&ow,&oh);
+                OSObject *ovSurfs[4]={};memcpy(ovSurfs,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(ovSurfs));
+                const bool ovEn=iceland_dpu_ov_enable_get()!=0;
+                IcelandDpuOvReq scene[kOvMaxLayers]={};
+                int nextPend[kOvMaxLayers]={-1,-1,-1};
+                bool ovAnyActive=false;
+                for(unsigned e=0;e<kOvMaxLayers;++e) {
+                    const unsigned layer=e+1u;
+                    if(ovEn && (reqMask&(1u<<layer))) {
+                        OvParsed ovp={};
+                        if(ovSurfs[layer] && parseExtraLayer(reinterpret_cast<const unsigned char *>(request),ovSurfs[layer],layer,ow,oh,ovp) && !ovp.hidden) {
+                            const int oslot=ovDirectSlot(e,ovSurfs[layer],ovp.memory);
+                            if(oslot>=0) {
+                                ovFlushCpuCache(ovp.memory,ovp.stride*(ovp.src[1]+ovp.src[3]));
+                                scene[e]={ovState->slots[e][oslot].iova,uint32_t(ovp.stride),ovp.src[0],ovp.src[1],ovp.dst[0],ovp.dst[1],ovp.dst[2],ovp.dst[3],uint8_t(ovp.opaque?1:0),{}};
+                                nextPend[e]=oslot;ovAnyActive=true;
+                            } else if(ovState->activeLayer[e]) { nextPend[e]=-2; }
+                        } else if(ovState->activeLayer[e]) { nextPend[e]=-2; }
+                    } else if(ovEn && ovState->activeLayer[e]) {
+                        scene[e]=ovState->curReq[e];ovAnyActive=true;
+                    } else if(!ovEn && ovState->activeLayer[e]) {
+                        nextPend[e]=-2;
+                    }
+                }
+                if(ovAnyActive && iceland_dpu_ov_stage_scene(scene,kOvMaxLayers) && iceland_dpu_ov_commit_only()) {
+                    for(unsigned e=0;e<kOvMaxLayers;++e) {
+                        ovState->pendingSlot[e]=nextPend[e];
+                        if(nextPend[e]>=0)ovState->pendingReq[e]=scene[e];
+                    }
+                    pendingSlot=shownSlot;latchRequest=request;transferred=true;
+                    latchStart=mach_absolute_time();
+                    if(latchTimer)latchTimer->setTimeoutUS(fastPoll()?200:500);
+                    return;
+                } else if(ovState->active) {
+                    (void)iceland_dpu_ov_disable(true);
+                    for(unsigned e=0;e<kOvMaxLayers;++e)ovState->pendingSlot[e]=-2;
+                    pendingSlot=shownSlot;latchRequest=request;transferred=true;
+                    latchStart=mach_absolute_time();
+                    if(latchTimer)latchTimer->setTimeoutUS(fastPoll()?200:500);
+                    return;
+                }
+                transferred=true;native_legacy_transfer_observed(kIOReturnSuccess,request,0);finishTransfer(request,true);return;
+            }
+        }
         if(curArmed && curApply(request)==2) {   // S12-006: a swap that only moves / changes / hides the pointer: registers, then retired
             if(dmWord()) {   // P3-3 icedmerge: counted only
                 const OriginalLegacySwapRequest *behind=queuedBehind(request);
@@ -3281,6 +3363,47 @@ public:
             if(!gpuWrote(request)) {transferred=true;return;}
             const int slot=directSlot(surface,memory);
             bool pllArmed2=false;
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+            if(slot>=0 && ovMultiLayer && ovState) {
+                uint32_t reqMask=0;memcpy(&reqMask,reinterpret_cast<const unsigned char *>(request)+kRequestMasks,4);
+                const bool ovEn=iceland_dpu_ov_enable_get()!=0;
+                if((reqMask&0xeu)!=0u || (!ovEn && ovState->active)) {
+                    OSObject *ovSurfs[4]={};memcpy(ovSurfs,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(ovSurfs));
+                    IcelandDpuOvReq scene[kOvMaxLayers]={};
+                    int nextPend[kOvMaxLayers]={-1,-1,-1};
+                    bool ovAnyActive=false;
+                    for(unsigned e=0;e<kOvMaxLayers;++e) {
+                        const unsigned layer=e+1u;
+                        if(ovEn && (reqMask&(1u<<layer))) {
+                            OvParsed ovp={};
+                            if(ovSurfs[layer] && parseExtraLayer(reinterpret_cast<const unsigned char *>(request),ovSurfs[layer],layer,width,height,ovp) && !ovp.hidden) {
+                                const int oslot=ovDirectSlot(e,ovSurfs[layer],ovp.memory);
+                                if(oslot>=0) {
+                                    ovFlushCpuCache(ovp.memory,ovp.stride*(ovp.src[1]+ovp.src[3]));
+                                    scene[e]={ovState->slots[e][oslot].iova,uint32_t(ovp.stride),ovp.src[0],ovp.src[1],ovp.dst[0],ovp.dst[1],ovp.dst[2],ovp.dst[3],uint8_t(ovp.opaque?1:0),{}};
+                                    nextPend[e]=oslot;ovAnyActive=true;
+                                } else if(ovState->activeLayer[e]) { nextPend[e]=-2; }
+                            } else if(ovState->activeLayer[e]) { nextPend[e]=-2; }
+                        } else if(ovEn && ovState->activeLayer[e]) {
+                            scene[e]=ovState->curReq[e];ovAnyActive=true;
+                        } else if(!ovEn && ovState->activeLayer[e]) {
+                            nextPend[e]=-2;
+                        }
+                    }
+                    if(ovAnyActive) {
+                        if(iceland_dpu_ov_stage_scene(scene,kOvMaxLayers)) {
+                            for(unsigned e=0;e<kOvMaxLayers;++e) {
+                                ovState->pendingSlot[e]=nextPend[e];
+                                if(nextPend[e]>=0)ovState->pendingReq[e]=scene[e];
+                            }
+                        }
+                    } else if(ovState->active) {
+                        (void)iceland_dpu_ov_disable(false);
+                        for(unsigned e=0;e<kOvMaxLayers;++e)ovState->pendingSlot[e]=-2;
+                    }
+                }
+            }
+#endif
             if(slot>=0) {
                 native_legacy_swap_stage(1);
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
@@ -3790,6 +3913,153 @@ public:
         if((m[1]&2) || !surfaces[1])curDrop();else curShow(bytes,surfaces[1]);
         return curLastKind=(m[0]&~2u)?1:2;
     }
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+    // Wave 7.33: 4-Layer Hardware Overlay Engine (DMA1..DMA5 + LM0..LM3 Stages 6..8)
+    static constexpr unsigned kOvMaxLayers=3,kOvSlotsPerLayer=3;
+    struct OvState {
+        DirectSlot slots[kOvMaxLayers][kOvSlotsPerLayer];
+        int shownSlot[kOvMaxLayers];
+        int pendingSlot[kOvMaxLayers];
+        IcelandDpuOvReq curReq[kOvMaxLayers];
+        IcelandDpuOvReq pendingReq[kOvMaxLayers];
+        bool activeLayer[kOvMaxLayers];
+        bool active;
+        uint32_t maxLayers;
+    };
+    OvState *ovState; // heap-allocated only when ovMultiLayer arms (zero object/data bloat)
+    bool ovMultiLayer;
+    struct OvParsed {
+        IOMemoryDescriptor *memory;
+        uint64_t stride;
+        uint32_t src[4],dst[4];
+        bool hidden,opaque;
+    };
+    void ovResetState() {
+        if(!ovState)return;
+        bzero(ovState,sizeof(*ovState));
+        for(unsigned e=0;e<kOvMaxLayers;++e){ovState->shownSlot[e]=-1;ovState->pendingSlot[e]=-1;}
+        ovState->maxLayers=1u;
+    }
+    void ovReleaseSlots() {
+        if(!ovState)return;
+        for(unsigned e=0;e<kOvMaxLayers;++e) {
+            for(unsigned k=0;k<kOvSlotsPerLayer;++k) {
+                if(ovState->slots[e][k].surface) {
+                    ovState->slots[e][k].memory->complete();
+                    OSSafeReleaseNULL(ovState->slots[e][k].memory);
+                    OSSafeReleaseNULL(ovState->slots[e][k].surface);
+                }
+            }
+            ovState->shownSlot[e]=-1;ovState->pendingSlot[e]=-1;ovState->activeLayer[e]=false;
+        }
+        ovState->active=false;
+    }
+    void ovRetirePending() {
+        if(!ovMultiLayer || !ovState)return;
+        bool anyAct=false;
+        for(unsigned e=0;e<kOvMaxLayers;++e) {
+            const int ps=ovState->pendingSlot[e];
+            if(ps==-2) {
+                ovState->shownSlot[e]=-1;ovState->activeLayer[e]=false;ovState->pendingSlot[e]=-1;
+            } else if(ps>=0) {
+                ovState->shownSlot[e]=ps;ovState->curReq[e]=ovState->pendingReq[e];
+                ovState->activeLayer[e]=true;ovState->pendingSlot[e]=-1;
+            }
+            if(ovState->activeLayer[e])anyAct=true;
+        }
+        ovState->active=anyAct;
+    }
+    bool parseExtraLayer(const unsigned char *b,OSObject *s,unsigned layerIdx,uint32_t width,uint32_t height,OvParsed &out) {
+        out={};
+        if(!s || layerIdx<1u || layerIdx>kOvMaxLayers || !s->metaCast("IOSurface"))return false;
+        uint32_t masks[3]={};memcpy(masks,b+kRequestMasks,12);
+        const uint32_t bit=1u<<layerIdx;
+        if((masks[1]&bit)!=0u){out.hidden=true;return true;}
+        memcpy(out.src,b+kRequestRect0+16u*layerIdx,16);
+        memcpy(out.dst,b+kRequestRect1+16u*layerIdx,16);
+        if(!out.src[2] || !out.src[3] || !out.dst[2] || !out.dst[3])return false;
+        if(out.src[2]!=out.dst[2] || out.src[3]!=out.dst[3])return false;
+        if(out.dst[0]>width || out.dst[2]>width-out.dst[0] || out.dst[1]>height || out.dst[3]>height-out.dst[1])return false;
+        const uint32_t fmt=native_legacy_surface_format(s),planes=native_legacy_surface_planes(s);
+        if(!nativeBgra(fmt,planes))return false;
+        const uint32_t sw=native_legacy_surface_width(s),sh=native_legacy_surface_height(s);
+        if(out.src[0]>sw || out.src[2]>sw-out.src[0] || out.src[1]>sh || out.src[3]>sh-out.src[1])return false;
+        out.memory=native_legacy_surface_descriptor(s);
+        out.stride=native_legacy_surface_stride(s);
+        const uint64_t alloc=native_legacy_surface_allocation(s);
+        if(!out.memory || !out.memory->metaCast("IOMemoryDescriptor") ||
+           !out.stride || out.stride>0xffffu || (out.stride & 3u) ||
+           out.memory->getLength()>8192ull*4096 ||
+           !native_legacy_surface_bounds(out.src[0]+out.src[2],out.src[1]+out.src[3],out.stride,alloc,out.memory->getLength()))return false;
+        out.opaque=false;
+        return true;
+    }
+    int ovDirectSlot(unsigned e,OSObject *surface,IOMemoryDescriptor *memory) {
+        if(!ovState || !directPages || e>=kOvMaxLayers)return -1;
+        ++directClock;
+        for(unsigned k=0;k<kOvSlotsPerLayer;++k) {
+            if(ovState->slots[e][k].surface==surface && ovState->slots[e][k].memory==memory) {
+                ovState->slots[e][k].used=directClock;
+                return int(k);
+            }
+        }
+        int pick=-1;
+        for(unsigned k=0;k<kOvSlotsPerLayer;++k) {
+            if(int(k)==ovState->shownSlot[e] || int(k)==ovState->pendingSlot[e])continue;
+            if(pick<0 || !ovState->slots[e][k].surface || (ovState->slots[e][pick].surface && ovState->slots[e][k].used<ovState->slots[e][pick].used))pick=int(k);
+        }
+        if(pick<0)return -1;
+        DirectSlot &slot=ovState->slots[e][pick];
+        if(slot.surface) {
+            slot.memory->complete();OSSafeReleaseNULL(slot.memory);OSSafeReleaseNULL(slot.surface);
+        }
+        if(memory->getLength()>8192ull*4096 || memory->prepare()!=kIOReturnSuccess)return -1;
+        unsigned count=0;bool ok=true;
+        SegWalk walk(memory);
+        for(IOByteCount offset=0;offset<memory->getLength() && ok;) {
+            IOByteCount length=0;
+            const addr64_t pa=walk.seg(offset,&length);
+            if(!pa || (pa&0xfff) || !length){ok=false;break;}
+            for(IOByteCount at=0;at<length && offset+at<memory->getLength();at+=4096) {
+                if(count>=8192){ok=false;break;}
+                directPages[count++]=pa+at;
+            }
+            offset+=length;
+        }
+        const unsigned smmuSlot=e*kOvSlotsPerLayer+unsigned(pick);
+        const uint32_t iova=(ok && count)?iceland_dpu_ov_map(smmuSlot,directPages,count):0u;
+        if(!iova){memory->complete();return -1;}
+        surface->retain();memory->retain();
+        slot={surface,memory,iova,directClock,directPages[0],{},0};
+        return pick;
+    }
+    static void ovFlushCpuCache(IOMemoryDescriptor *mem,uint64_t bytes) {
+        if(!mem || !bytes)return;
+        const uint64_t len=bytes<mem->getLength()?bytes:mem->getLength();
+        if(len>(8ull<<20))return;
+        if(IOMemoryMap *m=mem->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache)) {
+            const uintptr_t va=(uintptr_t)m->getVirtualAddress();
+            if(va && m->getLength()>=len) {
+                const uintptr_t end=va+len;
+                for(uintptr_t p=va&~63ull;p<end;p+=64u) {
+                    __asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
+                }
+                __asm__ volatile("dsb sy" ::: "memory");
+            }
+            m->release();
+        }
+    }
+    void publishMultiLayers(uint32_t maxLayers) {
+        OSDictionary *layers=OSDictionary::withCapacity(2);
+        OSNumber *count=OSNumber::withNumber(maxLayers,32);
+        if(layers && count && layers->setObject("MaxNumLayers",count))setProperty("IOMFBNumLayers",layers);
+        OSSafeReleaseNULL(count);OSSafeReleaseNULL(layers);
+        setProperty("IOMFBRGBMultiPlaneSupportKey",true);
+        setProperty("IOMFBYUVSupportKey",false);
+        setProperty("IOMFBRGBSupportsCursorOnSCLregionKey",true);
+        IOLog("disp: [OV] published %u-layer HW overlay contract (DMA1..DMA5, LM0..LM3 Stages 6..8)\n",maxLayers);
+    }
+#endif
     void curPublish() {
         // the layer contract, read once at login: published only now that the plane is armed
         OSDictionary *layers=OSDictionary::withCapacity(1);
@@ -4181,12 +4451,43 @@ public:
             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
             const unsigned cursorKind=curKind(bytes,surfaces);   // S12-006: 0 none, 1 layer 0 + the cursor's state, 2 the cursor only
+            bool ovAcceptedExtra=false,ovAcceptedOnly=false;
+            if(ovMultiLayer && ovState && !fake) {
+                const uint32_t uMask=word(kRequestMasks),dMask=word(kRequestMasks+4),sMask=word(kRequestMasks+8);
+                if((uMask&~0xfu)==0u && (dMask&~0xfu)==0u && sMask==0u && (uMask&0xeu)!=0u) {
+                    const bool ovEn=iceland_dpu_ov_enable_get()!=0;
+                    IcelandDpuOvReq cand[kOvMaxLayers]={};
+                    bool extraOk=true,anyCand=false;
+                    for(unsigned e=0;e<kOvMaxLayers && extraOk;++e) {
+                        const unsigned layer=e+1u;
+                        if((uMask&(1u<<layer))==0u) {
+                            if(ovEn) {
+                                if(ovState->pendingSlot[e]>=0){cand[e]=ovState->pendingReq[e];anyCand=true;}
+                                else if(ovState->pendingSlot[e]!=-2 && ovState->activeLayer[e]){cand[e]=ovState->curReq[e];anyCand=true;}
+                            }
+                            continue;
+                        }
+                        if((dMask&(1u<<layer))!=0u || !surfaces[layer])continue;
+                        if(!ovEn){extraOk=false;break;}
+                        OvParsed ovp={};
+                        if(!parseExtraLayer(bytes,surfaces[layer],layer,width,height,ovp)){extraOk=false;break;}
+                        if(!ovp.hidden) {
+                            cand[e]={0u,uint32_t(ovp.stride),ovp.src[0],ovp.src[1],ovp.dst[0],ovp.dst[1],ovp.dst[2],ovp.dst[3],uint8_t(ovp.opaque?1:0),{}};
+                            anyCand=true;
+                        }
+                    }
+                    if(extraOk && anyCand && !iceland_dpu_ov_can_plan(cand,kOvMaxLayers))extraOk=false;
+                    if(extraOk && (uMask&1u)==0u)ovAcceptedOnly=true;
+                    else if(extraOk && (uMask&1u)!=0u && surface && surface->metaCast("IOSurface"))ovAcceptedExtra=true;
+                }
+            }
 #else
             const unsigned cursorKind=0;
+            const bool ovAcceptedExtra=false,ovAcceptedOnly=false;
 #endif
-            if(cursorKind==2){reason=0;accepted=true;}
-            else if(surface && surface->metaCast("IOSurface") && (!surfaces[1] || cursorKind==1) && !surfaces[2] && !surfaces[3] &&
-               native_legacy_single_layer_state(cursorKind==1?word(kRequestMasks)&~2u:word(kRequestMasks),cursorKind==1?word(kRequestMasks+4)&~2u:word(kRequestMasks+4),word(kRequestMasks+8))) {
+            if(cursorKind==2 || ovAcceptedOnly){reason=0;accepted=true;}
+            else if(surface && surface->metaCast("IOSurface") && (ovAcceptedExtra || ((!surfaces[1] || cursorKind==1) && !surfaces[2] && !surfaces[3] &&
+               native_legacy_single_layer_state(cursorKind==1?word(kRequestMasks)&~2u:word(kRequestMasks),cursorKind==1?word(kRequestMasks+4)&~2u:word(kRequestMasks+4),word(kRequestMasks+8))))) {
                 reason=3;
                 uint32_t source[4]={},target[4]={};
                 memcpy(source,bytes+kRequestRect0,sizeof(source));memcpy(target,bytes+kRequestRect1,sizeof(target));
@@ -4198,7 +4499,8 @@ public:
                 const bool scaled=!plain && scaleOn() && width && height && options &&   // DISP3 kit 2: or icedisp_mirror (panel)
                     scaledGeometry(source,target,word(kRequestDims),word(kRequestDims+4),width,height,&scaledSourceWidth,&scaledSourceHeight);
                 // DISP3 kit 1 / 2: a letterboxed (or otherwise scaled) mirror frame, with icedpo_mirror / icedisp_mirror
-                const bool letter=!plain && !scaled && letterOn() && width && height && options &&
+                const bool letter=!plain && !scaled && !ovAcceptedExtra && letterOn() && width && height && options &&
+                    source[2]>=640u && source[3]>=480u &&
                     letterGeometry(source,target,word(kRequestDims),word(kRequestDims+4),width,height,letterR);
                 if(letter){scaledSourceWidth=source[2];scaledSourceHeight=source[3];}
                 const bool geometryOk=(plain && dims) || scaled || letter;
@@ -4442,8 +4744,13 @@ public:
             hz=native_legacy_refresh_hz();if(!hz || hz>240)hz=60;
             if(!ratesOn() && paceDiv()>1 && hz/paceDiv()>=24)hz/=paceDiv();   // perf1: icedisp_pace=N, the timing element at the pace
         }
-        const unsigned rates=fake?1:rateCount(hz);
-        const bool dpout=fake && fakeMode==4,dpo=dpout && dpoL;   // iceland DP10: the link's modes (dpoPrep), else the placeholder
+        const bool dpout=fake && fakeMode==4,dpo=dpout && dpoL;
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+        const bool dfpsMulti=!fake && !dpo && !ratesOn();
+#else
+        const bool dfpsMulti=false;
+#endif
+        const unsigned rates=fake?1:(dfpsMulti?4u:rateCount(hz));   // iceland DP10: the link's modes (dpoPrep), else the placeholder
         // iceland DP5: the fake display's colour element names Colorimetry 0, not 16 (boot-arg icedpfake_cm=N, fake only, gives N;
         // 16 is DP2 / DP3's). QuartzCore 27.3 IOMFBDisplay::update_digital_modes classes an 8-bit RGB full-range colour mode with
         // Colorimetry 16 as mode class 13 when the display's flag +0x7848 is set, and update_framebuffer_locked then sets the
@@ -4495,8 +4802,9 @@ public:
                 }
                 if(!dpoModes)timingsDone=false;
             }
+            static const unsigned kDfpsRates[4]={144u,120u,90u,60u};
             for(unsigned index=0;!dpo && index<rates && timingsDone;++index) {
-                const unsigned rate=rateHz(hz,index);
+                const unsigned rate=dfpsMulti?kDfpsRates[index]:rateHz(hz,index);
                 uint8_t timingData[80]={};
                 uint32_t hTotal=width+160,vTotal=height+23;
                 auto word=[&](unsigned offset,uint32_t value){memcpy(timingData+offset,&value,4);};
@@ -4509,9 +4817,8 @@ public:
                 word(68,(uint32_t)((uint64_t)hTotal*vTotal*rate));
                 OSObject *timing=native_legacy_ioav_timing(timingData,2,4);
                 if(!timing){timingsDone=false;break;}
-                // The first element is the panel's own rate and the preferred one (score == id, as it always was); the second is
-                // the half rate, one score lower.
-                ident(timing,kDisplayTimingID+index,index?uint32_t(kDisplayTimingID-1):uint32_t(kDisplayTimingID));
+                const uint32_t score=dfpsMulti?(rate==hz?3000u:(2000u-index)):(index?uint32_t(kDisplayTimingID-1):uint32_t(kDisplayTimingID));
+                ident(timing,kDisplayTimingID+index,score);
                 native_legacy_ioav_timing_colors(timing,timingColors);
                 timingsDone=timings->setObject(timing);
                 OSSafeReleaseNULL(timing);
@@ -5305,6 +5612,31 @@ public:
             setRateDivider(timingID==kDisplayTimingID?1:2);
             return kIOReturnSuccess;
         }
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+        if(!ratesOn() && colorID==kDisplayColorID && timingID>=kDisplayTimingID && timingID<kDisplayTimingID+4u) {
+            static const uint32_t kDfpsRates[4]={144u,120u,90u,60u};
+            uint32_t nhz=kDfpsRates[timingID-kDisplayTimingID];
+            const uint32_t curHz=iceland_dpu_dfps_hz();
+            if(nhz!=curHz) {
+                const int rc=iceland_dpu_dfps_set(nhz);
+                if(rc<0)return kIOReturnError;
+            }
+            IOWorkLoop *loop=getWorkLoop();
+            auto rateAct=[](OSObject *owner,void *arg,void *,void *,void *)->IOReturn {
+                NativeLegacyDisplay *self=static_cast<NativeLegacyDisplay *>(owner);
+                const unsigned rhz=*static_cast<unsigned *>(arg);
+                self->vsyncHz=rhz;
+                nanoseconds_to_absolutetime(1000000000ull/rhz,&self->vsyncInterval);
+                return kIOReturnSuccess;
+            };
+            if(loop)loop->runAction(rateAct,this,&nhz);
+            else rateAct(this,&nhz,nullptr,nullptr,nullptr);
+            native_legacy_set_refresh_properties(this);
+            uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+            setProperty("DisplayWidth",width,32);setProperty("DisplayHeight",height,32);setProperty("DPTimingModeId",timingID,32);
+            return kIOReturnSuccess;
+        }
+#endif
         if(colorID!=kDisplayColorID || timingID!=kDisplayTimingID)return kIOReturnBadArgument;
         uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
         setProperty("DisplayWidth",width,32);setProperty("DisplayHeight",height,32);setProperty("DPTimingModeId",timingID,32);
@@ -5312,7 +5644,7 @@ public:
     }
     IOReturn setDisplayDevice(uint32_t) override {return kIOReturnSuccess;}
     // No gamma hardware: the scanout is the surface as given. The family's get_gamma_table keeps answering unsupported.
-    IOReturn setGammaTable(void *) override {return kIOReturnSuccess;}
+    IOReturn setGammaTable(void *tbl) override {if(!fake && tbl)hakios_iceland_dpu_pcc_set_gamma(static_cast<const uint32_t *>(tbl));return kIOReturnSuccess;}
     IOReturn setColorRemapMode(uint32_t mode) override {colorRemapMode=mode;return kIOReturnSuccess;}
     bool remapSaid;   // no initializer (see validatedAt)
     IOReturn getColorRemapMode(uint32_t *mode) override {
@@ -5322,7 +5654,7 @@ public:
         return kIOReturnSuccess;
     }
     // No color matrix hardware either; the compositor's matrix is accepted, as the virtual-machine display accepts it.
-    IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t) override {return kIOReturnSuccess;}
+    IOReturn swapSetColorMatrix(void *mat,uint32_t fn,uint32_t) override {if(!fake && mat)hakios_iceland_dpu_pcc_set_matrix(static_cast<const uint64_t *>(mat),fn);return kIOReturnSuccess;}
 #endif
 #define LEAF(n) __attribute__((noreturn,noinline)) void opaque##n() override { native_legacy_backend_guard(n,this,__builtin_return_address(0)); }
     NATIVE_LEGACY_LEAVES(LEAF)

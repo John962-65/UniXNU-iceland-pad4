@@ -550,6 +550,7 @@ se_baud(uint32_t baud)
 }
 
 /* b then b2 through the M sequencer, one byte per FIFO word; false on a timeout (the command cancelled) */
+/* Wave 7.30 (yzddmr6 bf737b45): a started H4 frame is always sent whole to TX completion (sleep/IBS checks run before byte 0). */
 static bool
 se_tx(const uint8_t *b, int n, const uint8_t *b2, int n2)
 {
@@ -2002,6 +2003,12 @@ struct kb_state {
 	uint32_t irq_waits, irq_woke, irq_rxw, iw_last, ik_last, ir_last;
 	uint32_t rpa_adv_pad;
 	struct rpa_adv_state *rpa_adv;          /* Wave 7.28 (QcaBluetooth PR #8): Continuity RPA + 16-slot ext-adv tracker */
+	/* Wave 7.30 (QcaBluetooth PR #12): bounded 2-entry inbound LE event queue during RX FIFO saturation */
+	uint8_t  le_pend[2][24];
+	uint8_t  le_pend_len[2];
+	uint8_t  le_pend_cnt;
+	uint8_t  le_pend_pad;
+	uint32_t le_pend_queued, le_pend_flushed;
 };
 struct rpa_adv_state {
 	struct qbt_rpa_engine eng;
@@ -2473,15 +2480,50 @@ wake_writers(void)
 	}
 }
 
+/* Wave 7.30 (QcaBluetooth PR #12): drain bounded 2-entry LE event queue while sv_lock is held */
+static void
+kb_le_pend_drain_locked(void)
+{
+	if (ops == NULL || !sv.open) {
+		return;
+	}
+	while (KB->le_pend_cnt > 0 && KB->le_pend_len[0] <= TTY_FIFO - sv.rx_len) {
+		const uint32_t pn = KB->le_pend_len[0];
+		fifo_put(sv.rx, sv.rx_head, &sv.rx_len, KB->le_pend[0], pn);
+		KB->le_pend_flushed++;
+		KB->le_pend_cnt--;
+		if (KB->le_pend_cnt > 0) {
+			memcpy(KB->le_pend[0], KB->le_pend[1], sizeof(KB->le_pend[0]));
+			KB->le_pend_len[0] = KB->le_pend_len[1];
+		}
+		wake_readers();
+	}
+}
+
 /* one whole H4 packet to the client; dropped when nobody has the node open or it does not read */
 static void
 host_emit(const uint8_t *p, uint32_t n)
 {
 	lck_mtx_lock(&sv_lock);
-	if (!sv.open || n > TTY_FIFO - sv.rx_len) {
+	kb_le_pend_drain_locked();
+	if (!sv.open) {
 		sd.dropped++;
 		if (ops != NULL) {
 			RX->drop[p[0] >= 2 && p[0] <= 5 ? p[0] : 0]++;  /* bt3: by H4 type */
+		}
+	} else if (n > TTY_FIFO - sv.rx_len || (ops != NULL && KB->le_pend_cnt > 0)) {
+		/* Preserve LE Meta / Cmd Complete / Disconn Complete ordering when FIFO is saturated (QcaBluetooth #12) */
+		if (ops != NULL && p[0] == 0x04 && n >= 4 && n <= sizeof(KB->le_pend[0]) &&
+		    (p[1] == 0x3e || p[1] == 0x0e || p[1] == 0x05) && KB->le_pend_cnt < 2) {
+			const uint8_t at = KB->le_pend_cnt++;
+			memcpy(KB->le_pend[at], p, n);
+			KB->le_pend_len[at] = (uint8_t)n;
+			KB->le_pend_queued++;
+		} else {
+			sd.dropped++;
+			if (ops != NULL) {
+				RX->drop[p[0] >= 2 && p[0] <= 5 ? p[0] : 0]++;  /* bt3: by H4 type */
+			}
 		}
 	} else {
 		fifo_put(sv.rx, sv.rx_head, &sv.rx_len, p, n);
@@ -4379,6 +4421,7 @@ sv_read(__unused dev_t dev, struct uio *uio, int ioflag)
 			n = (uint32_t)uio_resid(uio);
 		}
 		fifo_get(sv.rx, &sv.rx_head, &sv.rx_len, chunk, n);
+		kb_le_pend_drain_locked();
 		lck_mtx_unlock(&sv_lock);
 		error = uiomove((const char *)chunk, (int)n, uio);
 		lck_mtx_lock(&sv_lock);

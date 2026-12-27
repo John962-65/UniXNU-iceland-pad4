@@ -2500,6 +2500,9 @@ native_iceland_hid_probe(void)
 #endif /* XNU_TARGET_OS_OSX */
 
 // Wave 7.25: OPD2513 magnetic pogo keyboard + trackpad callbacks (opt-in pogo-kbd=4, zhangxucheng018 PR #2).
+extern "C" bool iceland_swipe_ready(void) { return false; }
+extern "C" void iceland_swipe_send(uint32_t value) { (void)value; }
+
 extern "C" int
 iceland_pogo_report(const uint8_t *keys)
 {
@@ -2545,3 +2548,42 @@ iceland_pogo_pointer(const uint8_t *report)
 	}
 	return native_iceland_hid_send(gDevice, report, 6) == kIOReturnSuccess ? 0 : -1;
 }
+
+/* W733: Native MTCompactV7 Apple Trackpad gesture feed for Pogo Cover touchpad */
+static icelandmtp::State gPogoMtpState;
+static uint32_t gPogoMtpReports;
+
+extern "C" bool
+iceland_mtp_active(void)
+{
+	return gMtpOn != 0 && __atomic_load_n(&gMtp, __ATOMIC_ACQUIRE) != nullptr;
+}
+
+extern "C" void
+iceland_mtp_feed(uint16_t mask, const uint16_t x[10], const uint16_t y[10])
+{
+	IOService *mtp = __atomic_load_n(&gMtp, __ATOMIC_ACQUIRE);
+	if (!mtp || gMtpOn == 0) {
+		return;
+	}
+	const uint16_t zeros[10] = {};
+	const uint16_t *px = x ? x : zeros;
+	const uint16_t *py = y ? y : zeros;
+	uint8_t out[2][icelandmtp::kReportMax];
+	uint32_t len[2] = {};
+	unsigned reports = 0;
+	if (gLock) {
+		IOLockLock(gLock);
+	}
+	reports = icelandmtp::frame(gPogoMtpState, mask, px, py, (uint32_t)nowMs(), out, len);
+	if (gLock) {
+		IOLockUnlock(gLock);
+	}
+	for (unsigned i = 0; i < reports; i++) {
+		(void)native_iceland_hid_send(mtp, out[i], len[i]);
+		if (++gPogoMtpReports <= 3) {
+			IOLog("icehid: pogo mtp report %u: %u bytes, mask %#x\n", gPogoMtpReports, len[i], (unsigned)mask);
+		}
+	}
+}
+extern "C" void iceland_touch_sleep(bool entering) { (void)entering; }

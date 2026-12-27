@@ -313,6 +313,7 @@ extern uint64_t kvtophys(vm_offset_t va);
 extern void IOSleep(unsigned int milliseconds);
 extern uint32_t psci_smp_hvc;
 int hakios_iceland_usbh_ss_held(void);                 /* hakios_iceland_usbcon.c: its USB3 PHY is up */
+extern volatile uint32_t hakios_iceland_usbh_pan_dp;   /* Wave 7.30 (QcomDwc3 #6): cleared on 4-lane DP unplug */
 extern int hakios_iceland_rpmh_arc(const char *name, uint32_t vlvl);   /* DPX item 1: hakios_iceland_adsp.c, MMCX for HBR3 */
 extern void hakios_iceland_ipcc_dsp_kick(void);       /* DPA2: hakios_iceland_ipcc.c (the sound service's doorbell wait) */
 
@@ -496,6 +497,8 @@ static struct dp4 {
 	/* the I2C engine (sheng GeniI2c's fields we use) */
 	uint32_t g_txw, g_rxw;
 	uint8_t edid[512];
+	bool edid_cached;               /* Wave 7.30 (yzddmr6 #819): reuse validated EDID on same-plug retrain */
+	uint32_t edid_lanes;
 	/* DP6: SE-DMA, the SMMU route, the WCD's page selector, the self-test */
 	uint32_t i2ctest, i2ctest_at;
 	bool dma, w_dma, w_smmu, m_on, page_known, w_page, i2c_done;
@@ -3528,10 +3531,16 @@ s3_settle(void)
 	memcpy(k, dp->edid + 8, 4);
 	e0[0] = dp->edid[126];
 	e0[1] = dp->edid[127];
+	if (dp->edid_cached && dp->edid_lanes == dp->s3_maxln && !dp->ml.placeholder && dp->edid[0] == 0 && dp->edid[1] == 0xff) {
+		say("s3 edid: same-plug retrain (%u lanes): reusing validated EDID (#819)\n", dp->s3_maxln);
+		return;
+	}
 	if (!s2_edid()) {
 		say("s3 edid: the re-read FAILED: the first read is used\n");
 		return;
 	}
+	dp->edid_cached = true;
+	dp->edid_lanes = dp->s3_maxln;
 	say("s3 edid: re-read after the sink settled: %s (maker / product %02x%02x %02x%02x -> %02x%02x %02x%02x, checksum %02x -> "
 	    "%02x, %u -> %u extensions)\n", memcmp(k, dp->edid + 8, 4) == 0 && e0[1] == dp->edid[127] ? "the same EDID" : "CHANGED",
 	    k[0], k[1], k[2], k[3], dp->edid[8], dp->edid[9], dp->edid[10], dp->edid[11], e0[1], dp->edid[127], e0[0], dp->edid[126]);
@@ -4786,6 +4795,12 @@ s2_down(const char *why)
 	if (dp->done & DP_CLK) {
 		s2_clk_undo();
 	}
+	dp->edid_cached = false;
+	dp->edid_lanes = 0;
+	if (dp->mux == 2u && hakios_iceland_usbh_pan_dp == 2u) {
+		/* Wave 7.30 (QcomDwc3 #6): release 4-lane DP hold so next USB 3.0 plug recovers SuperSpeed cleanly */
+		hakios_iceland_usbh_pan_dp = 0;
+	}
 	dp->done = 0;
 	dp->up = false;
 	say("s2: undone (%s)\n", why);
@@ -4799,6 +4814,8 @@ s2_up(bool again)
 		dp->plugs++;
 		dp->fails++;                            /* P123-98b: counted as failed until a picture stands for 10 s */
 		dp->redos = 0;
+		dp->edid_cached = false;
+		dp->edid_lanes = 0;
 	}
 	dp->sink = true;
 	dp->redo_at = 0;

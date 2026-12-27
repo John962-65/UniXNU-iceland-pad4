@@ -1354,6 +1354,58 @@ nvt_fw_ok(void)
  * is cmd 0x01, value 0x02 - ShengNovatekTouch sends exactly that pair after the download and again after three
  * seconds without a finger, and on their hardware the thread then has no CPU time.
  */
+/* Wave 7.30 (yzddmr6 #815): NT36536 Double-Tap to Wake (opt-in icetouch_d2w=1, default 0) */
+extern int hakios_iceland_backlight_dark(void);
+extern int hakios_iceland_backlight_power(int on);
+#define NT36536_CMD_WAKEUP_GESTURE      0x13u
+#define NT36536_GESTURE_DOUBLE_TAP      15u
+#define NT36536_GESTURE_EXTENDED        30u
+
+static bool
+nvt_host_cmd(uint8_t cmd)
+{
+	uint8_t state = 0;
+	for (unsigned n = 0; n < 5u; n++) {
+		if (state != cmd) {
+			uint8_t w[3] = { EVENT_MAP_HOST_CMD, cmd, 0 };
+			nvt_set_page(EVENT_BUF_ADDR);
+			ctp_write(w, 3);
+		}
+		sleep_ms(20);
+		uint8_t r[2] = { EVENT_MAP_HOST_CMD, 0 };
+		nvt_set_page(EVENT_BUF_ADDR);
+		ctp_read(r, 2);
+		state = r[1];
+		if (state == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
+nvt_gesture_is_dtap(const uint8_t *f, uint32_t len)
+{
+	if (len < 65u) {
+		return false;
+	}
+	uint8_t sum = 0;
+	for (uint32_t i = 0; i < 64u; i++) {
+		sum = (uint8_t)(sum + f[i]);
+	}
+	if ((uint8_t)(sum + f[64]) != 0) {
+		return false;
+	}
+	uint8_t id = (uint8_t)(f[0] >> 3);
+	if (id == NT36536_GESTURE_EXTENDED) {
+		if (f[1] != 1u) {
+			return false;
+		}
+		id = f[2];
+	}
+	return id == NT36536_GESTURE_DOUBLE_TAP;
+}
+
 static int
 nvt_custom_cmd(uint8_t cmd, uint16_t value)
 {
@@ -2252,6 +2304,8 @@ icetouch_thread(void *parameter, __unused wait_result_t result)
 	uint32_t rl_mode = 0, rl_seen = 0, rl_checks = 0, rl_bad = 0, rl_recov = 0, rl_failed = 0;
 	uint64_t rl_at = 0;
 	bool rl_forced = false;
+	uint32_t d2w_on = 0, d2w_wakes = 0;
+	bool d2w_dark = false, d2w_armed = false;
 
 	PE_parse_boot_argn("icetouch_flip", &flip, sizeof(flip));
 	PE_parse_boot_argn("icetouch_trace", &trace, sizeof(trace));
@@ -2313,6 +2367,10 @@ icetouch_thread(void *parameter, __unused wait_result_t result)
 			    READ_LEN_HEAD, HEAD_SLOTS - 1, READ_LEN_FINGERS - READ_LEN_HEAD, HEAD_SLOTS - 1);
 		}
 		PE_parse_boot_argn("icetouchrl", &rl_mode, sizeof(rl_mode));	/* S12-017: built in 1; 2 = test; 0 off */
+		(void)PE_parse_boot_argn("icetouch_d2w", &d2w_on, sizeof(d2w_on));
+		if (d2w_on) {
+			say("icetouch_d2w=1: NT36536 double-tap-to-wake enabled (#815)\n");
+		}
 		if (rl_mode > 2) {
 			rl_mode = 1;
 		}
@@ -2490,6 +2548,21 @@ icetouch_thread(void *parameter, __unused wait_result_t result)
 				}
 			}
 		}
+		if (d2w_on) {
+			const bool now_dark = hakios_iceland_backlight_dark() != 0;
+			if (now_dark && !d2w_dark) {
+				d2w_dark = true;
+				if (nvt_host_cmd(NT36536_CMD_WAKEUP_GESTURE)) {
+					sleep_ms(50);
+					nvt_set_page(EVENT_BUF_ADDR);
+					d2w_armed = true;
+					say("icetouch_d2w: armed wakeup gesture 0x13\n");
+				}
+			} else if (!now_dark && d2w_dark) {
+				d2w_dark = false;
+				d2w_armed = false;
+			}
+		}
 		if (tirq != NULL) {
 			if (iceirq_tlmm_latched(tirq)) {
 				iceirq_tlmm_ack(tirq);  /* BTT1: the dispatcher's latch, acknowledged before the read */
@@ -2500,6 +2573,18 @@ icetouch_thread(void *parameter, __unused wait_result_t result)
 			wr(PIN_INTR_STATUS(PIN_INT), 0);
 			seen.edges++;
 			edge = true;
+		}
+		if (d2w_armed && edge) {
+			uint8_t gb[66] = { 0 };
+			nvt_set_page(EVENT_BUF_ADDR);
+			ctp_read(gb, 66);
+			if (nvt_gesture_is_dtap(gb + 1, 65)) {
+				d2w_wakes++;
+				d2w_armed = false;
+				say("icetouch_d2w: double-tap wake #%u\n", d2w_wakes);
+				(void)hakios_iceland_backlight_power(1);
+			}
+			continue;
 		}
 		due = edge || now - last_read >= (any_down ? 25000u : 200000u);
 		if (due) {

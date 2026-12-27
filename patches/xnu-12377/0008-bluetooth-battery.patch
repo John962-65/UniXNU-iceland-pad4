@@ -955,7 +955,7 @@ index b11ab26e7e4b7c48087bb94db88751a07b856eb9..d033ef797c9bfda4ad603d11a9f77304
 +}
 +#endif /* XNU_TARGET_OS_OSX */
 diff --git a/iokit/Kernel/RedwoodBattery.cpp b/iokit/Kernel/RedwoodBattery.cpp
-index 87223c22ed65a887fd4589e6d460cc7ba66c11c5..39b2c78d6e13dac25d5481e23fb5273c1ee2e7ad 100644
+index 87223c22ed65a887fd4589e6d460cc7ba66c11c5..88df9b9ea23766578f1d06a4c7d628dccb87f589 100644
 --- a/iokit/Kernel/RedwoodBattery.cpp
 +++ b/iokit/Kernel/RedwoodBattery.cpp
 @@ -23,10 +23,17 @@
@@ -976,7 +976,7 @@ index 87223c22ed65a887fd4589e6d460cc7ba66c11c5..39b2c78d6e13dac25d5481e23fb5273c
  
  /* The same as struct redwood_battery_state in bsd/sys/redwood_input.h, which is not seen from here. */
  struct redwood_battery_state {
-@@ -39,9 +46,41 @@ struct redwood_battery_state {
+@@ -39,9 +46,54 @@ struct redwood_battery_state {
  	int32_t charge_uah, full_uah, design_uah, cycles;
  	int32_t usb_type;
  	int32_t usb_voltage_uv, usb_current_ua;
@@ -987,6 +987,19 @@ index 87223c22ed65a887fd4589e6d460cc7ba66c11c5..39b2c78d6e13dac25d5481e23fb5273c
  extern "C" void RedwoodBatteryReport(const void * state, unsigned size);
 +extern "C" void hakios_iceland_syscfg_publish(void);	/* INST17R5 F3: iokit/Kernel/HakiosIcelandSysCfg.cpp (icesyscfg, code default 1) */
 +extern "C" void hakios_iceland_smc_report(uint32_t millivolts, bool online, bool valid);	/* PERF11A rank17: iokit/Kernel/HakiosIcelandSmc.cpp (icesmc=1) */
++extern "C" void iceland_cpu_telemetry(uint32_t out[8]);
++extern "C" void iceland_gpu_telemetry(uint32_t out[6]);
++extern "C" volatile uint32_t iceland_perf_mode;
++extern "C" volatile uint32_t iceland_thermal_unlock;
++struct IcelandSuperVoocTelemetry {
++	uint8_t  probed, master_ok, slave_ok, master_id, slave_id, master_r07, slave_r07, vooc_ctrl, vooc_int;
++	uint8_t  active_mode, wcd_ok, wcd_en, wcd_sel0, hs_rx, hs_flag, bus_clk_mask, bus_ready_mask;
++	uint8_t  adapter_id, stage, vooc_head, curr_level;
++	int32_t  vooc_en_rc;
++	uint32_t hs_hits, slave_cfg, wcd_cfg, slave_err, wcd_err, tx_count, rx_count;
++	int32_t  vbus_mv, vbat_mv, vac_mv, vout_mv, ibus_ma, slave_ibus_ma, watts;
++};
++extern "C" int iceland_supervooc_get_telemetry(struct IcelandSuperVoocTelemetry *out);
 +
 +/*
 + * PEER1 item 3.3 (8 Dec), icebatpack=1 (built in; =0 on a line: no pack child, as before): the child service macOS
@@ -1018,7 +1031,7 @@ index 87223c22ed65a887fd4589e6d460cc7ba66c11c5..39b2c78d6e13dac25d5481e23fb5273c
  
  class RedwoodBattery : public IOPMPowerSource
  {
-@@ -49,11 +88,27 @@ class RedwoodBattery : public IOPMPowerSource
+@@ -49,11 +101,27 @@ class RedwoodBattery : public IOPMPowerSource
  
  public:
  	void report(const struct redwood_battery_state * b);
@@ -1046,7 +1059,7 @@ index 87223c22ed65a887fd4589e6d460cc7ba66c11c5..39b2c78d6e13dac25d5481e23fb5273c
  };
  
  OSDefineMetaClassAndStructors(RedwoodBattery, IOPMPowerSource);
-@@ -95,6 +150,20 @@ RedwoodBattery::object(const char * key, OSObject * value)
+@@ -95,6 +163,20 @@ RedwoodBattery::object(const char * key, OSObject * value)
  	OSSafeReleaseNULL(symbol);
  }
  
@@ -1067,7 +1080,7 @@ index 87223c22ed65a887fd4589e6d460cc7ba66c11c5..39b2c78d6e13dac25d5481e23fb5273c
  /*
   * What iOS calls the charger by (IOPSKeysPrivate.h's kIOPSFamilyCode*, iokit_family_err(sub_iokit_usb, n)),
   * from Linux's POWER_SUPPLY_USB_TYPE_*, as the DSP gives it.
-@@ -112,6 +181,304 @@ family_code(int usb_type)
+@@ -112,6 +194,304 @@ family_code(int usb_type)
  	}
  }
  
@@ -1372,7 +1385,7 @@ index 87223c22ed65a887fd4589e6d460cc7ba66c11c5..39b2c78d6e13dac25d5481e23fb5273c
  void
  RedwoodBattery::report(const struct redwood_battery_state * b)
  {
-@@ -144,6 +511,157 @@ RedwoodBattery::report(const struct redwood_battery_state * b)
+@@ -144,6 +524,191 @@ RedwoodBattery::report(const struct redwood_battery_state * b)
  	if (b->cycles > 0) {
  		setCycleCount((unsigned) b->cycles);
  	}
@@ -1525,12 +1538,46 @@ index 87223c22ed65a887fd4589e6d460cc7ba66c11c5..39b2c78d6e13dac25d5481e23fb5273c
 +		/* PERF11A rank17: feed the AppleSMC stand-in (HakiosIcelandSmc.cpp; a no-op without icesmc=1) */
 +		hakios_iceland_smc_report(b->voltage_uv > 0 ? uint32_t(b->voltage_uv / 1000) : 0, b->external != 0,
 +		    b->voltage_uv > 0);
++		/* W733: Publish live CPU/GPU/SuperVOOC/PerfMode telemetry on IOPMPowerSource for PadMonitor & PadFpsHud */
++		{
++			uint32_t ct[8] = {0}, gt[6] = {0};
++			struct IcelandSuperVoocTelemetry st = {};
++			iceland_cpu_telemetry(ct);
++			iceland_gpu_telemetry(gt);
++			number("CpuMMHz", (long long)ct[0]);
++			number("CpuMMaxMHz", (long long)ct[1]);
++			number("CpuMUtilPct", (long long)ct[2]);
++			number("CpuMTempDeciC", (long long)(int32_t)ct[3]);
++			number("CpuPMHz", (long long)ct[4]);
++			number("CpuPMaxMHz", (long long)ct[5]);
++			number("CpuPUtilPct", (long long)ct[6]);
++			number("CpuPTempDeciC", (long long)(int32_t)ct[7]);
++			number("GpuMHz", (long long)gt[0]);
++			number("GpuMaxMHz", (long long)gt[1]);
++			number("GpuBusyPct", (long long)gt[2]);
++			number("GpuTempDeciC", (long long)(int32_t)gt[3]);
++			number("GpuPerfLevel", (long long)gt[4]);
++			number("GpuBwLevel", (long long)gt[5]);
++			number("PerfMode", (long long)__atomic_load_n(&iceland_perf_mode, __ATOMIC_RELAXED));
++			number("ThermalUnlock", (long long)__atomic_load_n(&iceland_thermal_unlock, __ATOMIC_RELAXED));
++			if (iceland_supervooc_get_telemetry(&st) == 0) {
++				number("SuperVOOCMode", (long long)st.active_mode);
++				number("SuperVOOCStage", (long long)st.stage);
++				number("SuperVOOCWatts", (long long)st.watts);
++				number("SuperVOOCVbusMv", (long long)st.vbus_mv);
++				number("SuperVOOCVacMv", (long long)st.vac_mv);
++				number("SuperVOOCVbatMv", (long long)st.vbat_mv);
++				number("SuperVOOCIbusMa", (long long)st.ibus_ma);
++				number("SuperVOOCMasterId", (long long)st.master_id);
++				number("SuperVOOCSlaveId", (long long)st.slave_id);
++			}
++		}
 +	}
 +#endif
  
  	if (b->external) {
  		OSDictionary * adapter = OSDictionary::withCapacity(6);
-@@ -182,7 +700,25 @@ RedwoodBattery::report(const struct redwood_battery_state * b)
+@@ -182,7 +747,25 @@ RedwoodBattery::report(const struct redwood_battery_state * b)
  		OSSafeReleaseNULL(n);
  		OSSafeReleaseNULL(none);
  	}
@@ -1557,7 +1604,7 @@ index 87223c22ed65a887fd4589e6d460cc7ba66c11c5..39b2c78d6e13dac25d5481e23fb5273c
  }
  
  /* With every reading of the battery (bsd/dev/redwood_battery.c); the first one makes the service. One caller at a time. */
-@@ -220,6 +756,9 @@ RedwoodBatteryReport(const void * state, unsigned size)
+@@ -220,6 +803,9 @@ RedwoodBatteryReport(const void * state, unsigned size)
  			made->release();
  			return;
  		}
@@ -1567,7 +1614,7 @@ index 87223c22ed65a887fd4589e6d460cc7ba66c11c5..39b2c78d6e13dac25d5481e23fb5273c
  		made->registerService();
  		battery = made;
  		IOLog("RedwoodBattery: the battery's power source is up: %d%%, %s\n", (b->percent_hundredths + 50) / 100,
-@@ -227,4 +766,27 @@ RedwoodBatteryReport(const void * state, unsigned size)
+@@ -227,4 +813,27 @@ RedwoodBatteryReport(const void * state, unsigned size)
  		return;
  	}
  	battery->report(b);

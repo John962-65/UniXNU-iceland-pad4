@@ -288,7 +288,7 @@ identify(const struct peripheral *p, uint8_t type, uint8_t sub_from, uint8_t sub
 #define PON_KPDPWR              0x80
 #define PON_RESIN               0x40
 #define GPIO_LEVEL              0x01
-#define POLL_MS                 16
+#define POLL_MS                 50      /* Wave 7.30 (UniXNU-iceland b274791): relaxed fallback poll (IRQ mode unaffected) */
 
 static uint32_t debounce_looks = 3;     /* icebuttons_debounce */
 /*

@@ -469,10 +469,10 @@ index 1a2bbebc52805d45855085d36a7e91d59388085e..0670f7bf4324346e04b2bd245060e8b9
  	$(_v)for obj in ${OBJS}; do	\
  		 $(ECHO) $(TARGET)/$(CURRENT_KERNEL_CONFIG)/$${obj}; \
 diff --git a/iokit/conf/files b/iokit/conf/files
-index 197834c6ea2c4959072af49010d170c79bfdefba..373cde3a9278aab1d51c1eafedf1dfa6047679d4 100644
+index 197834c6ea2c4959072af49010d170c79bfdefba..2133e948fcb0d14dec4eb92844529b92fee03b95 100644
 --- a/iokit/conf/files
 +++ b/iokit/conf/files
-@@ -81,16 +81,67 @@ iokit/Kernel/IOGuardPageMemoryDescriptor.cpp		optional iokitcpp
+@@ -81,16 +81,69 @@ iokit/Kernel/IOGuardPageMemoryDescriptor.cpp		optional iokitcpp
  
  iokit/Kernel/IOPlatformExpert.cpp			optional iokitcpp
  iokit/Kernel/GenericARMPE.cpp			optional iokitcpp
@@ -540,11 +540,13 @@ index 197834c6ea2c4959072af49010d170c79bfdefba..373cde3a9278aab1d51c1eafedf1dfa6
 +# kit1-sleep: the Pad's half of platform sleep (boot-arg platform-sleep=1; sheng's ShengSleep.cpp): the power key as the wake
 +# source, the TLMM INTR_CFG pass, the watchdog tick, the backlight after two frames
 +iokit/Native/IcelandSleep/IcelandSleep.cpp		optional iokitcpp
++iokit/Native/IcelandSleep/GeniI2c.c			optional iokitcpp
++iokit/Native/IcelandSleep/IcelandSuperVooc.cpp		optional iokitcpp
 +
  iokit/Kernel/IOCPU.cpp					optional iokitcpp
  iokit/Kernel/IOPlatformActions.cpp			optional iokitcpp
  
-@@ -120,8 +171,9 @@ iokit/Tests/TestServices/TestIODeviceMemoryRosetta.cpp optional iokitcpp
+@@ -120,8 +173,9 @@ iokit/Tests/TestServices/TestIODeviceMemoryRosetta.cpp optional iokitcpp
  iokit/Tests/TestServices/TestIOUserClient2022Entitlements.cpp optional iokitcpp
  iokit/Tests/TestServices/TestIOServiceUserNotification.cpp optional iokitcpp
  iokit/Tests/TestServices/TestIODataQueues.cpp optional iokitcpp

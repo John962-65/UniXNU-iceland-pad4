@@ -1589,7 +1589,7 @@ index 0f9a0e0042c00c45c05a6b62a779198e2feec2dd..00000000000000000000000000000000
 -	}
 -}
 diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
-index 7f281d261d19c734fb70cc5024af36d2d3bf7db4..0a7399db0a798181a297d8e25117282817a20895 100644
+index 7f281d261d19c734fb70cc5024af36d2d3bf7db4..c4a1b674de1565f0bb87f90a287b7d1df12bf25a 100644
 --- a/osfmk/arm/arm_init.c
 +++ b/osfmk/arm/arm_init.c
 @@ -364,6 +364,12 @@ arm_init(
@@ -1605,24 +1605,27 @@ index 7f281d261d19c734fb70cc5024af36d2d3bf7db4..0a7399db0a798181a297d8e251172828
  	arm_slide_rebase_and_sign_image();
  	loader_checkpoint(31);   /* past slide/rebase/sign */
  
-@@ -435,6 +441,10 @@ arm_init(
+@@ -435,6 +441,13 @@ arm_init(
  
  
  	{
++#if defined(ICELAND_VM16K) && ICELAND_VM16K && (ARM_PGSHIFT != 12 || __ARM_MIXED_PAGE_SIZE__ || !XNU_TARGET_OS_OSX)
++#error "Iceland VM16K needs a single 4 KiB translation granule and the macOS profile"
++#endif
 +		/* Native non-Apple 4K builds expose the hardware page size at any RAM size. */
-+#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__ && !defined(ICELAND_VM16K)
 +		PAGE_SHIFT_CONST = ARM_PGSHIFT;
 +#else
  		/*
  		 * Select the advertised kernel page size.
  		 */
-@@ -453,8 +463,14 @@ arm_init(
+@@ -453,8 +466,14 @@ arm_init(
  			PAGE_SHIFT_CONST = ARM_PGSHIFT;
  		}
  
 +#endif
 +
-+#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__ && !defined(ICELAND_VM16K)
 +		page_shift_user32 = ARM_PGSHIFT;
 +#else
  		/* 32-bit apps always see 16KB page size */
@@ -1631,7 +1634,7 @@ index 7f281d261d19c734fb70cc5024af36d2d3bf7db4..0a7399db0a798181a297d8e251172828
  #ifdef  APPLETYPHOON
  		if (PE_parse_boot_argn("cpus_defeatures", &cpus_defeatures, sizeof(cpus_defeatures))) {
  			if ((cpus_defeatures & 0xF) != 0) {
-@@ -606,6 +622,9 @@ arm_init(
+@@ -606,6 +625,9 @@ arm_init(
  	loader_checkpoint(19);
  	kprintf("kprintf initialized\n");
  	loader_checkpoint(50);   /* hakios: past the first kprintf */
@@ -1641,7 +1644,7 @@ index 7f281d261d19c734fb70cc5024af36d2d3bf7db4..0a7399db0a798181a297d8e251172828
  
  	serialmode = 0;
  	if (PE_parse_boot_argn("serial", &serialmode, sizeof(serialmode))) {
-@@ -906,6 +925,9 @@ arm_init_cpu(
+@@ -906,6 +928,9 @@ arm_init_cpu(
  
  	if (should_kprintf) {
  		kprintf("arm_cpu_init(): cpu %d online\n", cpu_data_ptr->cpu_number);
@@ -1651,7 +1654,7 @@ index 7f281d261d19c734fb70cc5024af36d2d3bf7db4..0a7399db0a798181a297d8e251172828
  	}
  
  	if (cpu_data_ptr == &BootCpuData && ml_is_quiescing()) {
-@@ -951,7 +973,9 @@ arm_init_idle_cpu(
+@@ -951,7 +976,9 @@ arm_init_idle_cpu(
  #if __arm64__
  	wfe_timeout_init();
  	pmap_clear_user_ttb();
@@ -1798,14 +1801,14 @@ index b5b3ba9356e6d3b5361100a0c1724a8c5a77c65b..55a0331929cbbf93246a034c4368c916
  		FlushPoC_Dcache();
  		InvalidatePoU_Icache();
 diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
-index 29846632027fa1bd13c1d34809106e2188810a85..f2752e245685182d40769ad8b35bcd61ab36976d 100644
+index 29846632027fa1bd13c1d34809106e2188810a85..1b12a9d6e39b64485ded7717e92e659dafeb9b02 100644
 --- a/osfmk/arm/commpage/commpage.c
 +++ b/osfmk/arm/commpage/commpage.c
 @@ -154,8 +154,13 @@ commpage_populate(void)
  #if __arm64__
  	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_32_LEGACY + _COMM_PAGE_RW_OFFSET)) = (uint8_t) page_shift_user32;
  	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_32 + _COMM_PAGE_RO_OFFSET)) = (uint8_t) page_shift_user32;
-+#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__ && !defined(ICELAND_VM16K)
 +	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_64_LEGACY + _COMM_PAGE_RW_OFFSET)) = (uint8_t) FOURK_PAGE_SHIFT;
 +	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_64 + _COMM_PAGE_RO_OFFSET)) = (uint8_t) FOURK_PAGE_SHIFT;
 +#else
@@ -2308,10 +2311,10 @@ index 29ea6d86efa0960b8be9a6dffa3a7d62e6dc7dd5..c43f2354d725ff459a9322e853762349
  
  #if HAS_ARM_FEAT_SME
 diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
-index 756af52163a57a83ff61ec1097512eed98e6b660..e86633f2632db1a22a8369f4f2ddb6895d045b29 100644
+index 756af52163a57a83ff61ec1097512eed98e6b660..9aa920fe8aa4f5017d94d67af2774eccbdb9bfe3 100644
 --- a/osfmk/arm64/arm_vm_init.c
 +++ b/osfmk/arm64/arm_vm_init.c
-@@ -349,6 +349,95 @@ SECURITY_READ_ONLY_LATE(vm_map_address_t) physmap_end = (vm_map_address_t)0;
+@@ -349,6 +349,100 @@ SECURITY_READ_ONLY_LATE(vm_map_address_t) physmap_end = (vm_map_address_t)0;
   */
  SECURITY_READ_ONLY_LATE(addr64_t) first_avail_phys = 0;
  
@@ -2363,7 +2366,7 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..e86633f2632db1a22a8369f4f2ddb689
 + * span's aperture they came out of the addresses the kernel map's ranges share, 2 GiB of about 3 GiB on a board with
 + * 6 GiB, and allocations failed with KERN_NO_SPACE. memory-outside=0 leaves the memory alone.
 + */
-+#define ARM_VM_OUTSIDE_RANGES 16
++#define ARM_VM_OUTSIDE_RANGES 24
 +#define ARM_VM_OUTSIDE_LIMIT  ((vm_map_size_t)16 << 30)  /* bytes of runs at most: the per-page tables take ~1/400 */
 +
 +typedef struct {
@@ -2401,13 +2404,18 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..e86633f2632db1a22a8369f4f2ddb689
 +	{ 0x9ce80000, 0x9fc80000 },     /* 46 MiB, after the compute DSP's tree, before the security processor's memory */
 +	{ 0xa0910000, 0xa1380000 },     /* 10.4 MiB, after SoCCP's tree, before the audio DSP's */
 +	{ 0xd7c00000, 0xd8000000 },     /* 4 MiB, after global-sync, before TrustZone */
++	/* W733 12 GB OPD2513 high-RAM recovery (+401.1 MiB, verified against /proc/iomem & EFI reservations): */
++	{ 0xae6c00000ULL, 0xaeec00000ULL }, /* +128.0 MiB: above loader 0xae6b80000, below U-Boot MEMRESERVE 0xaeec0b040 */
++	{ 0xaeec40000ULL, 0xaf0d80000ULL }, /* +33.25 MiB: above RTPROP 0xaeec28040, below SMBIOS 0xaf0d8d000 */
++	{ 0xaf0da0000ULL, 0xaffd80000ULL }, /* +239.875 MiB: above SMBIOS, below 0xaffda0000 reserved */
 +};
 +SECURITY_READ_ONLY_LATE(uint32_t)                       arm_vm_iceram_more;
++SECURITY_READ_ONLY_LATE(uint64_t)                       arm_vm_sboost_heap_pa;
 +
  /*
   * Bounds of the kernelcache; used for accounting.
   */
-@@ -378,6 +467,22 @@ SECURITY_READ_ONLY_LATE(static boolean_t)               kva_active = FALSE;
+@@ -378,6 +472,22 @@ SECURITY_READ_ONLY_LATE(static boolean_t)               kva_active = FALSE;
  #define ARM64_PAGE_UNGUARDED (0)
  #define ARM64_PAGE_GUARDED   (1)
  
@@ -2430,7 +2438,7 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..e86633f2632db1a22a8369f4f2ddb689
  /* "physical to kernel virtual" - given a physical address, return the corresponding physical aperture address */
  vm_map_address_t
  phystokv(pmap_paddr_t pa)
-@@ -389,6 +494,11 @@ phystokv(pmap_paddr_t pa)
+@@ -389,6 +499,11 @@ phystokv(pmap_paddr_t pa)
  		}
  	}
  	if (__improbable((pa < gPhysBase) || ((pa - gPhysBase) >= real_phys_size))) {
@@ -2442,7 +2450,7 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..e86633f2632db1a22a8369f4f2ddb689
  		panic("%s: illegal PA: 0x%llx; phys base 0x%llx, size 0x%llx", __func__,
  		    (unsigned long long)pa, (unsigned long long)gPhysBase, (unsigned long long)real_phys_size);
  	}
-@@ -414,6 +524,12 @@ phystokv_range(pmap_paddr_t pa, vm_size_t *max_len)
+@@ -414,6 +529,12 @@ phystokv_range(pmap_paddr_t pa, vm_size_t *max_len)
  		*max_len = len;
  	}
  	if (__improbable((pa < gPhysBase) || ((pa - gPhysBase) >= real_phys_size))) {
@@ -2455,7 +2463,7 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..e86633f2632db1a22a8369f4f2ddb689
  		panic("%s: illegal PA: 0x%llx; phys base 0x%llx, size 0x%llx", __func__,
  		    (unsigned long long)pa, (unsigned long long)gPhysBase, (unsigned long long)real_phys_size);
  	}
-@@ -428,6 +544,15 @@ ml_static_vtop(vm_offset_t va)
+@@ -428,6 +549,15 @@ ml_static_vtop(vm_offset_t va)
  			return va - ptov_table[i].va + ptov_table[i].pa;
  		}
  	}
@@ -2471,7 +2479,7 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..e86633f2632db1a22a8369f4f2ddb689
  	if (__improbable((va < gVirtBase) || (((vm_address_t)(va) - gVirtBase) >= gPhysSize))) {
  		panic("%s: illegal VA: %p; virt base 0x%llx, size 0x%llx", __func__,
  		    (void*)va, (unsigned long long)gVirtBase, (unsigned long long)gPhysSize);
-@@ -446,6 +571,264 @@ round_up_pte_hint_address(vm_offset_t address)
+@@ -446,6 +576,282 @@ round_up_pte_hint_address(vm_offset_t address)
  	return (address + (hint_size - 1)) & ~(hint_size - 1);
  }
  
@@ -2693,6 +2701,24 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..e86633f2632db1a22a8369f4f2ddb689
 +		}
 +		arm_vm_outside_add(base, end, reserved, reserved_size, 0);
 +	}
++	{
++		uint32_t sboost_want = 0;
++		PE_parse_boot_argn("iceamp_sboost", &sboost_want, sizeof(sboost_want));
++		if (sboost_want != 0) {
++			for (unsigned int i = arm_vm_outside_count; i-- > 0;) {
++				if (arm_vm_outside_table[i].end <= 0x100000000ull &&
++				    arm_vm_outside_table[i].end - arm_vm_outside_table[i].base >= 0x01000000ull) {
++					uint64_t carve = (arm_vm_outside_table[i].end & ~0x3fffffull) - 0x800000ull;
++					if (carve >= arm_vm_outside_table[i].base + 0x400000ull &&
++					    carve + 0x800000ull <= arm_vm_outside_table[i].end) {
++						arm_vm_sboost_heap_pa = carve;
++						arm_vm_outside_table[i].end = carve;
++						break;
++					}
++				}
++			}
++		}
++	}
 +	room = MIN(room, ARM_VM_OUTSIDE_LIMIT);
 +	for (unsigned int i = 0; i < arm_vm_outside_count; i++) {
 +		const vm_map_size_t size = arm_vm_outside_table[i].end - arm_vm_outside_table[i].base;
@@ -2736,7 +2762,7 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..e86633f2632db1a22a8369f4f2ddb689
  /* allocate a page for a page table: we support static and dynamic mappings.
   *
   * returns a virtual address for the allocated page
-@@ -1031,6 +1414,19 @@ arm_vm_page_granular_helper(vm_offset_t start, vm_offset_t _end, vm_offset_t va,
+@@ -1031,6 +1437,19 @@ arm_vm_page_granular_helper(vm_offset_t start, vm_offset_t _end, vm_offset_t va,
  
  			ppte = (pt_entry_t*)alloc_ptpage(pa_offset == 0);
  			bzero(ppte, ARM_PGBYTES);
@@ -2756,7 +2782,7 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..e86633f2632db1a22a8369f4f2ddb689
  			ppte_phys = kvtophys((vm_offset_t)ppte);
  
  			*tte2 = pa_to_tte(ppte_phys) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID;
-@@ -1265,9 +1661,75 @@ arm_vm_auxkc_init(void)
+@@ -1265,9 +1684,75 @@ arm_vm_auxkc_init(void)
  	return true;
  }
  
@@ -2832,7 +2858,7 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..e86633f2632db1a22a8369f4f2ddb689
  	segLOWESTTEXT = UINT64_MAX;
  	if (segSizePRELINKTEXT && (segPRELINKTEXTB < segLOWESTTEXT)) {
  		segLOWESTTEXT = segPRELINKTEXTB;
-@@ -1541,7 +2003,31 @@ arm_vm_physmap_slide(ptov_table_entry *temp_ptov_table, vm_map_address_t orig_va
+@@ -1541,7 +2026,31 @@ arm_vm_physmap_slide(ptov_table_entry *temp_ptov_table, vm_map_address_t orig_va
  	assert((temp_ptov_table[ptov_index].va & ARM_PGMASK) == 0);
  	temp_ptov_table[ptov_index].len = round_page(len);
  	pa_offset = temp_ptov_table[ptov_index].va - orig_va;
@@ -2865,7 +2891,7 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..e86633f2632db1a22a8369f4f2ddb689
  	++ptov_index;
  }
  
-@@ -1641,6 +2127,8 @@ arm_vm_physmap_init(boot_args *args)
+@@ -1641,6 +2150,8 @@ arm_vm_physmap_init(boot_args *args)
  
  	assert((temp_ptov_table[ptov_index - 1].va + temp_ptov_table[ptov_index - 1].len) <= physmap_end);
  
@@ -2874,7 +2900,7 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..e86633f2632db1a22a8369f4f2ddb689
  	// Sort in descending order of segment length.  LUT traversal is linear, so largest (most likely used)
  	// segments should be placed earliest in the table to optimize lookup performance.
  	qsort(temp_ptov_table, PTOV_TABLE_SIZE, sizeof(temp_ptov_table[0]), cmp_ptov_entries);
-@@ -1681,7 +2169,23 @@ arm_vm_prot_finalize(boot_args * args __unused)
+@@ -1681,7 +2192,23 @@ arm_vm_prot_finalize(boot_args * args __unused)
  	}
  
  	/* tighten permissions on kext read only data and code */
@@ -2899,7 +2925,7 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..e86633f2632db1a22a8369f4f2ddb689
  	arm_vm_page_granular_RNX(segPLKDATACONSTB, segSizePLKDATACONST, ARM64_GRANULE_ALLOW_BLOCK);
  
  	cpu_stack_alloc(&BootCpuData);
-@@ -1888,6 +2392,23 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -1888,6 +2415,23 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  #else
  	static_memory_end = physmap_base + mem_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE); // worst possible case for block alignment
  	physmap_end = physmap_base + real_phys_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE);
@@ -2923,7 +2949,7 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..e86633f2632db1a22a8369f4f2ddb689
  #endif // ARM_LARGE_MEMORY
  #endif
  
-@@ -1939,6 +2460,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -1939,6 +2483,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	 * to trampoline to KVA. this requires only 3 pages to stay resident.
  	 */
  	first_avail_phys = avail_start = args->topOfKernelData;
@@ -2931,7 +2957,7 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..e86633f2632db1a22a8369f4f2ddb689
  
  #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)
  	arm_replace_identity_map();
-@@ -2167,12 +2689,18 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2167,12 +2712,18 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	ml_enable_monitor();
  
  	set_mmu_ttb(invalid_ttep & TTBR_BADDR_MASK);
@@ -2950,7 +2976,7 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..e86633f2632db1a22a8369f4f2ddb689
  
  	// From here on out, we're off the bootstrap translation tables.
  
-@@ -2221,8 +2749,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2221,8 +2772,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  		flush_mmu_tlb();
  	}
  
@@ -2962,7 +2988,7 @@ index 756af52163a57a83ff61ec1097512eed98e6b660..e86633f2632db1a22a8369f4f2ddb689
  	vm_kernel_slid_base = segLOWESTTEXT;
  	// vm_kernel_slide is set by arm_init()->arm_slide_rebase_and_sign_image()
  	vm_kernel_stext = segTEXTB;
-@@ -2390,6 +2919,10 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2390,6 +2942,10 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	pmap_static_allocations_done();
  #endif
  	first_avail = avail_start;
@@ -6494,7 +6520,7 @@ index 2f5845f8e5c9e6229820ba3d72e8afac9bd61396..1ca99d174498779716532e1b52217ffd
  			mp_disable_preemption();
  			cpu_num = cpu_number();
 diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
-index e129f384ff3b60904aa09cd57eb13773bf80623b..ed9cc6bcca53dc1cb8bd160bc0d92a43e5eb563d 100644
+index e129f384ff3b60904aa09cd57eb13773bf80623b..de2d7edb7ebebec1811df096766ccd096e6b622c 100644
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
 @@ -46,6 +46,10 @@
@@ -6908,7 +6934,7 @@ index e129f384ff3b60904aa09cd57eb13773bf80623b..ed9cc6bcca53dc1cb8bd160bc0d92a43
 + * VM gets the loader's at once. One refused or bad page keeps all of that word's memory out: its list is wrong then.
 + */
 +#define ML_MEMTEST_KEY          0x5aa5c33c0ff0966dULL
-+#define ML_MEMTEST_RUNS         16      /* arm_vm_init.c ARM_VM_OUTSIDE_RANGES */
++#define ML_MEMTEST_RUNS         24      /* arm_vm_init.c ARM_VM_OUTSIDE_RANGES */
 +#define ML_MEMTEST_SHOWN        8       /* mismatching pages logged a pass */
 +
 +typedef struct {

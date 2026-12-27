@@ -559,6 +559,29 @@ ramp_bound(uint32_t from, uint32_t ticks)
 
 int hakios_iceland_backlight_step(int steps);
 int hakios_iceland_backlight_restore(void);
+bool iceland_backlight_is_dark(void);
+void iceland_backlight_step(int steps);
+int hakios_iceland_backlight_sleep(int dark);
+int hakios_iceland_backlight_clamshell_dark(int dark);
+
+bool
+iceland_backlight_is_dark(void)
+{
+	return sleep_dark || idle_dark != 0 || level_shown == 0;
+}
+
+void
+iceland_backlight_step(int steps)
+{
+	(void)hakios_iceland_backlight_step(steps);
+}
+
+int
+hakios_iceland_backlight_clamshell_dark(int dark)
+{
+	return hakios_iceland_backlight_sleep(dark);
+}
+
 
 /* n steps up or down the ladder from where the light is (off: from the level kept); the level set, or -errno */
 int

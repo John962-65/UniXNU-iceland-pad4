@@ -92,6 +92,13 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
+#include <IOKit/pwr_mgt/IOPM.h>
+#include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSString.h>
+#include <stdarg.h>
+#include "../IcelandHid/PogoWake.h"
+#include "IcelandLid.h"
+#include "LidClamshell.h"
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 #include <kern/thread.h>
@@ -115,7 +122,84 @@ void hakios_iceland_slp0_system_wake(uint64_t asleep_ms);  /* bsd/dev/hakios_ice
 uint32_t hakios_iceland_adsp_see(void);
 extern unsigned int processor_avail_count;      /* osfmk/kern/processor.c */
 extern volatile uint32_t native_legacy_swapstat[16];  /* NativeLegacyDisplay.cpp: [0] swaps, [7] copies, [9] flips, [10] latches */
+kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
+void gic_v3_spi_mask(uint32_t intid);
+void gic_v3_spi_unmask(uint32_t intid);
+int armcpu_spi_attach(uint32_t intid, bool edge, void (*fn)(void *), void *ctx, uint32_t *flags, uint64_t *count);
+int armcpu_spi_mask(uint32_t intid, bool mask);
+int armcpu_sleep_psci_control(int op, uint32_t arg);
+void iceland_power_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void iceland_pogo_power_sleep(bool sleep) __attribute__((weak_import));
+uint32_t iceland_pogo_power_status(void) __attribute__((weak_import));
+void iceland_pogo_sleep_prepare(void) __attribute__((weak_import));
+int iceland_pogo_sleep_check(void) __attribute__((weak_import));
+void iceland_pogo_sleep_restore(bool fromPogo) __attribute__((weak_import));
+bool iceland_lid_closed(void);
+void iceland_supervooc_sleep(bool entering) __attribute__((weak_import));
+void iceland_battmgr_prepare_sleep_fastcharge(void) __attribute__((weak_import));
+bool iceland_supervooc_want_standby_charge(void) __attribute__((weak_import));
+void iceland_sleep_supervooc_tick(bool wantStandbyCharge);
+bool iceland_sleep_is_dark_charge(void);
+void iceland_sleep_exit_dark_charge(const char *reason);
+bool iceland_sleep_try_enter_dark_charge(void);
+void iceland_touch_sleep(bool entering);
+int hakios_iceland_backlight_clamshell_dark(int dark);
 }
+
+/* Bridge UniXNU-iceland ArmCpu SPI & logging calls to our native GICv3 & IOLog */
+static struct {
+	uint32_t intid;
+	void (*fn)(void *);
+	void *ctx;
+} gArmCpuSpiBridge[4];
+
+static void
+armcpu_spi_trampoline(void *context, uint32_t intid)
+{
+	(void)intid;
+	uintptr_t idx = (uintptr_t)context;
+	if (idx < 4 && gArmCpuSpiBridge[idx].fn) {
+		gArmCpuSpiBridge[idx].fn(gArmCpuSpiBridge[idx].ctx);
+	}
+}
+
+extern "C" int
+armcpu_spi_attach(uint32_t intid, bool edge, void (*fn)(void *), void *ctx, uint32_t *flags, uint64_t *count)
+{
+	(void)count;
+	for (uintptr_t i = 0; i < 4; i++) {
+		if (gArmCpuSpiBridge[i].intid == 0 || gArmCpuSpiBridge[i].intid == intid) {
+			gArmCpuSpiBridge[i].intid = intid;
+			gArmCpuSpiBridge[i].fn = fn;
+			gArmCpuSpiBridge[i].ctx = ctx;
+			kern_return_t kr = gic_v3_spi_attach(intid, edge, armcpu_spi_trampoline, (void *)i);
+			if (kr != KERN_SUCCESS) return (int)kr;
+			if (flags) *flags = 3u;
+			return 0;
+		}
+	}
+	return -1;
+}
+
+extern "C" int
+armcpu_spi_mask(uint32_t intid, bool mask)
+{
+	if (mask) gic_v3_spi_mask(intid);
+	else gic_v3_spi_unmask(intid);
+	return 0;
+}
+
+extern "C" void
+iceland_power_log(const char *fmt, ...)
+{
+	char buf[256];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	IOLog("%s", buf);
+}
+
 void IOCPUSleepKernel(void);                    /* iokit/Kernel/IOCPU.cpp (C++ linkage) */
 
 /* osfmk/arm64/platform_sleep.h's layout, declared here (the board does not build against osfmk's private headers; sheng's
@@ -202,7 +286,7 @@ constexpr uint32_t kStatsOff = 0x48, kStatsRec = 32, kStatsN = 3, kXoKhz = 19200
 constexpr uint32_t kNames[kStatsN] = {'a' | 'o' << 8 | 's' << 16 | (uint32_t)'d' << 24, 'c' | 'x' << 8 | 's' << 16 | (uint32_t)'d' << 24,
     'd' | 'd' << 8 | 'r' << 16};   /* "aosd", "cxsd", "ddr" (the fourth byte of the last is a space or 0: compared on three) */
 
-enum {WakeNone, WakePower, WakeDsp, WakeSoccp, WakeRtc};
+enum {WakeNone, WakePower, WakeDsp, WakeSoccp, WakeRtc, WakePogo, WakeLid};
 
 /* the deeper-sleep state, one heap block (the weak kernel's __DATA has little room: only gD is static) */
 struct RpmhStat {uint32_t count; uint64_t accumulated;};
@@ -224,14 +308,17 @@ bool gKey, gTlmmPass, gDsp, gSoccp, gPonFound;
 uint32_t *gSaved, *gAsleep;     /* kPins each, from the heap (not __DATA) */
 struct {uint8_t type, high, low, en; uint32_t acc, pdcCfg, pdcBank; bool armed, pdcOn;} gKeySaved;
 volatile int gSource, gSwallow, gCpusCompleted;
-uint32_t gCx, gCxSleeps, gCxOut, gCxBack, gCxFail, gWakeBy[5], gWakeOther;   /* S15 Y4 (S18: [4] the RTC) */
+uint32_t gCx, gCxSleeps, gCxOut, gCxBack, gCxFail, gWakeBy[7], gWakeOther;   /* S15 Y4 (S18: [4] RTC, W732: [5] Pogo, [6] Lid) */
 uint64_t gCxAsleepMs, gCxWallMs, gCxSleepAt;
 uint32_t gWakeFrames;
 bool gTest;     /* sleep-test-after is set: an RTC alarm wake is a full wake */
+bool pogoWake;  /* UniXNU-iceland cce9804: pogo-w=1 enables Pogo UART + Hall lid wake */
+uint32_t gDarkChargeStandby;
+uint64_t gDarkChargeIdleSinceMs, gLastVetoLogMs;
 uint64_t gWakeAt;
 thread_call_t gBacklightCall, gHoldCall;
 IOPMDriverAssertionID gHold;
-const uint32_t kWakeSpis[] = {kPowerIntid, kIpccIntid};
+uint32_t gWakeSpis[4] = {kPowerIntid, kIpccIntid, 0, 0};
 
 inline uint32_t rd(vm_offset_t a) {uint32_t v; __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(a) : "memory"); return v;}
 inline void wr(vm_offset_t a, uint32_t v) {__asm__ volatile("str %w0, [%1]" : : "r"(v), "r"(a) : "memory");}
@@ -242,6 +329,25 @@ bool pinUsable(uint32_t pin) {
 	for (const auto &r : kReserved) if (pin >= r[0] && pin < r[0] + r[1]) return false;
 	return true;
 }
+
+/* Adapters for UniXNU-iceland's IcelandLid.inc (zero extra __DATA) */
+constexpr uint32_t kTlmmPins = kPins, kTlmmStride = kStride;
+inline volatile uint32_t *pinIntrCfg(uint32_t i) {
+	return reinterpret_cast<volatile uint32_t *>(gTlmm + i * kStride + kIntrCfg);
+}
+uint64_t sleepNowMs() {
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / NSEC_PER_MSEC;
+}
+bool iceland_buttons_irq_ready() { return gKey; }
+#define gTlmmVa gTlmm
+#define gSavedCfg gSaved
+#define gWakeSource gSource
+#include "IcelandLid.inc"
+#undef gTlmmVa
+#undef gSavedCfg
+#undef gWakeSource
 
 /* one SPMI command, polled for at most 1 ms (PMIC_ARB_TIMEOUT_US): 1 done, else the status */
 uint32_t arbWait(vm_offset_t status) {
@@ -495,6 +601,8 @@ void statsRead(RpmhStat *out) {
 
 void prepare() {
 	gSource = WakeNone;
+	const bool wfi = (gD == nullptr);
+	if (pogoWake && wfi && iceland_pogo_sleep_prepare) iceland_pogo_sleep_prepare();
 	if (gD && gD->statsOk) statsRead(gD->before);
 	gateUfs();   /* KERN-P2 item 6: UFS clocks/GDSCs off across s2idle (no-op without platform-sleep-gate=1) */
 	if (gIpcc) {
@@ -510,6 +618,7 @@ void prepare() {
 		}
 		barrier();
 	}
+	if (wfi) lidArm();
 	gKeySaved.armed = false;
 	if (gKey) armKey();
 	if (gD) armRtc();
@@ -521,6 +630,15 @@ void prepare() {
 int shouldWake(uint32_t intid) {
 	int wake = 0, rtcWake = 0;
 	const bool rtcArmed = gD && gD->armed;
+	if (intid == IcelandLid::intid && lidWakeEdge()) {
+		gSource = WakeLid;
+		return 1;
+	}
+	if (pogoWake && intid == kPogoWakeIntid && iceland_pogo_sleep_check && iceland_pogo_sleep_check() &&
+	    !iceland_lid_closed() && (!lidHealthy() || (lidRead() == IcelandLid::Open && (!lidArmed || !lidWasClosed)))) {
+		gSource = WakePogo;
+		return 1;
+	}
 	if (intid == kIpccIntid && gIpcc) return ipccWake();
 	if (intid != kPowerIntid || (!gKeySaved.armed && !rtcArmed)) return 0;
 	for (uint32_t word = 0; word * 32 < gBus0Apids; word++) {
@@ -561,6 +679,11 @@ int shouldWake(uint32_t intid) {
 }
 
 void restore() {
+	const uint32_t record = (++lidEntries << 8) | (lidArmed ? 16u : 0u) | (uint32_t)gSource;
+	__atomic_store_n(&lidLastWake, record, __ATOMIC_RELEASE);
+	lidDisarm();
+	if (pogoWake) __atomic_store_n(&lidResume, 1u, __ATOMIC_RELEASE);
+	if (pogoWake && iceland_pogo_sleep_restore) iceland_pogo_sleep_restore(gSource == WakePogo);
 	if (gD && gD->statsOk) statsRead(gD->after);
 	ungateUfs();   /* KERN-P2 item 6: clocks back before anything else runs */
 	if (gIpcc) ipccArm(false);
@@ -586,7 +709,7 @@ void restore() {
 
 void tick() {(void)icewdt_sleep_tick();}
 
-platform_sleep_board gBoard = {prepare, shouldWake, restore, kWakeSpis, 1, tick, 10};
+platform_sleep_board gBoard = {prepare, shouldWake, restore, gWakeSpis, 1, tick, 10};
 
 /* ---- after the wake: the backlight (sheng AppleARMBacklight.cpp wakeFired, LidClamshell.h lid_backlight_wake_ready) - */
 
@@ -594,14 +717,15 @@ uint32_t shownFrames() {return native_legacy_swapstat[7] + native_legacy_swapsta
 
 void backlightCheck(thread_call_param_t, thread_call_param_t) {
 	const bool counted = native_legacy_swapstat[0] != 0;   /* the display has shown frames at all */
-	const uint32_t frames = shownFrames() - gWakeFrames;
+	const uint32_t cur = shownFrames();
+	const uint32_t frames = cur - gWakeFrames;
 	uint64_t ns = 0;
 	absolutetime_to_nanoseconds(mach_absolute_time() - gWakeAt, &ns);
 	const uint64_t ms = ns / NSEC_PER_MSEC;
-	const bool ready = counted ? (frames >= 2 || ms >= 1500) : ms >= 600;
+	const bool ready = lid_backlight_wake_ready(counted, gWakeFrames, cur, ms);
 	if (!ready) {
 		uint64_t deadline;
-		clock_interval_to_deadline(20, NSEC_PER_MSEC, &deadline);
+		clock_interval_to_deadline(ms < 120 ? 8 : 20, NSEC_PER_MSEC, &deadline);
 		thread_call_enter_delayed(gBacklightCall, deadline);
 		return;
 	}
@@ -635,7 +759,8 @@ static void voteCensus(const char *tag) {
 
 const char *sourceName() {
 	return gSource == WakePower ? "the power key" : gSource == WakeDsp ? "the ADSP" : gSource == WakeSoccp ? "the SoCCP" :
-	    gSource == WakeRtc ? "the RTC alarm" : nullptr;
+	    gSource == WakeRtc ? "the RTC alarm" : gSource == WakePogo ? "pogo input" :
+	    gSource == WakeLid ? "iceland cover open" : nullptr;
 }
 
 /* S18: the deeper-sleep lines of one wake (after the has-powered-on notification: nothing prints while the CPUs are off) */
@@ -684,14 +809,48 @@ void deepWakeLog(const volatile struct platform_sleep_stats &st, uint64_t hz) {
 	    sourceName() ? sourceName() : reasonName(st.last_reason), st.last_intid);
 }
 
+IOReturn capabilityChange(void *, void *, natural_t message, IOService *, void *arg, vm_size_t) {
+	if (message != kIOMessageSystemCapabilityChange || !arg) return kIOReturnSuccess;
+	const auto *p = static_cast<const IOPMSystemCapabilityChangeParameters *>(arg);
+	const bool fromCpu = (p->fromCapabilities & kIOPMSystemCapabilityCPU) != 0;
+	const bool toCpu   = (p->toCapabilities & kIOPMSystemCapabilityCPU) != 0;
+	if ((p->changeFlags & kIOPMSystemCapabilityDidChange) && !fromCpu && toCpu) {
+		processBoardResume(IOService::getPMRootDomain());
+	}
+	if ((p->changeFlags & kIOPMSystemCapabilityWillChange) && fromCpu && !toCpu) {
+		if (iceland_supervooc_sleep) iceland_supervooc_sleep(true);
+		if (iceland_battmgr_prepare_sleep_fastcharge) iceland_battmgr_prepare_sleep_fastcharge();
+		if (iceland_touch_sleep) iceland_touch_sleep(true);
+	}
+	return kIOReturnSuccess;
+}
+
 IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_size_t) {
 	IOPMrootDomain *root = IOService::getPMRootDomain();
 	switch (message) {
+	case kIOMessageCanSystemSleep:
+		if (iceland_supervooc_want_standby_charge && iceland_supervooc_want_standby_charge()) {
+			const uint64_t now = sleepNowMs();
+			if (gLastVetoLogMs == 0 || (now - gLastVetoLogMs) >= 60000ULL) {
+				gLastVetoLogMs = now;
+				IOLog("icesleep: deferring idle system sleep while SuperVOOC fast-charging (<90%%)\n");
+			}
+			return kIOReturnBusy;
+		}
+		break;
 	case kIOMessageSystemWillSleep:
-		IOLog("icesleep: sleeping; wakes by the power key %s, the timer %s (%u s), adsp %s, soccp %s; sleepstate 0 (%d)\n",
+		gSource = WakeNone;
+		beginLidSuspend(root);
+		if (iceland_pogo_power_sleep) iceland_pogo_power_sleep(true);
+		IOLog("icesleep: sleeping; wakes by the power key %s, the timer %s (%u s), adsp %s, soccp %s, pogo %s, lid %s; sleepstate 0 (%d)\n",
 		    gKey ? "yes" : "NO", platform_sleep_wake_after() ? "yes" : "no", platform_sleep_wake_after(),
-		    gDsp ? "yes" : "no", gSoccp ? "yes" : "no", gDsp ? hakios_iceland_adsp_sleepstate(0) : -1);
+		    gDsp ? "yes" : "no", gSoccp ? "yes" : "no", pogoWake ? "yes" : "no", lidAttached ? "yes" : "no",
+		    gDsp ? hakios_iceland_adsp_sleepstate(0) : -1);
 		(void)hakios_iceland_backlight_sleep(1);
+		__atomic_store_n(&gDarkChargeStandby, 0u, __ATOMIC_RELEASE);
+		gDarkChargeIdleSinceMs = 0;
+		(void)hakios_iceland_backlight_clamshell_dark(0);
+		if (iceland_supervooc_sleep) iceland_supervooc_sleep(true);
 		if (gD) IOLog("icesleep: deep: going down: the wait is PSCI CPU_SUSPEND system 0x0200c354 -> cluster 0x01000054 -> core 0x4 -> WFI "
 		    "(%s); timed wake %s (EL1 timer backstop +%u s); UFS gating %s; CX votes withdrawn %s; RPMh counters %s\n",
 		    gD->osi ? "OS-initiated mode" : "platform-coordinated mode", gD->rtcOk && gD->wantRtc && platform_sleep_wake_after() ?
@@ -708,12 +867,32 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
 		}
 		break;
 	case kIOMessageSystemWillPowerOn:
+		processBoardResume(root);
 		if (root && gSource == WakePower) root->claimSystemWakeEvent(root, 0x1 /* kIOPMWakeEventSource */, "iceland power key");
 		if (root && gSource == WakeDsp) root->claimSystemWakeEvent(root, 0x1, "iceland adsp sleepstate_see");
 		if (root && gSource == WakeSoccp) root->claimSystemWakeEvent(root, 0x1, "iceland soccp glink");
 		if (root && gSource == WakeRtc) root->claimSystemWakeEvent(root, 0x1, "iceland pmic rtc alarm");
+		if (root && gSource == WakePogo) root->claimSystemWakeEvent(root, 0x1, "iceland pogo input");
+		if (root && gSource == WakeLid) root->claimSystemWakeEvent(root, 0x1, "iceland cover open");
+		break;
+	case kIOMessageSystemWillNotSleep:
+		if (!__atomic_load_n(&lidSuspending, __ATOMIC_ACQUIRE)) break;
+		gSource = WakeNone;
+		processBoardResume(root);
+		__atomic_store_n(&gDarkChargeStandby, 0u, __ATOMIC_RELEASE);
+		gDarkChargeIdleSinceMs = 0;
+		(void)hakios_iceland_backlight_clamshell_dark(0);
+		(void)hakios_iceland_backlight_sleep(0);
+		if (iceland_touch_sleep) iceland_touch_sleep(false);
+		if (iceland_supervooc_sleep) iceland_supervooc_sleep(false);
+		if (iceland_pogo_power_sleep) iceland_pogo_power_sleep(false);
+		__atomic_store_n(&lidSuspending, 0u, __ATOMIC_RELEASE);
 		break;
 	case kIOMessageSystemHasPoweredOn: {
+		processBoardResume(root);
+		__atomic_store_n(&gDarkChargeStandby, 0u, __ATOMIC_RELEASE);
+		gDarkChargeIdleSinceMs = 0;
+		(void)hakios_iceland_backlight_clamshell_dark(0);
 		const volatile struct platform_sleep_stats &st = platform_sleep_stats;
 		uint64_t hz;
 		__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
@@ -728,7 +907,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
 			absolutetime_to_nanoseconds(mach_absolute_time() - gCxSleepAt, &wallNs);
 			const uint64_t asleep = hz ? st.asleep_ticks / (hz / 1000) : 0;
 			gCxBack += n; gCxFail += bad; gCxSleeps++;
-			gWakeBy[gSource >= 0 && gSource < 5 ? gSource : 0]++;
+			gWakeBy[gSource >= 0 && gSource < 7 ? gSource : 0]++;
 			gCxWallMs += wallNs / NSEC_PER_MSEC;
 			gCxAsleepMs = asleep;   /* the platform's own total over all sleeps */
 			IOLog("icesleep: CX: %u votes sent again (%u not done); sleep %u: wall %llu ms of this one, platform asleep %llu ms in all (%llu %% of the %llu ms "
@@ -759,6 +938,10 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
 		gWakeAt = mach_absolute_time();
 		if (gBacklightCall) thread_call_enter(gBacklightCall);
 		else (void)hakios_iceland_backlight_sleep(0);
+		if (iceland_touch_sleep) iceland_touch_sleep(false);
+		if (iceland_supervooc_sleep) iceland_supervooc_sleep(false);
+		if (iceland_pogo_power_sleep) iceland_pogo_power_sleep(false);
+		__atomic_store_n(&lidSuspending, 0u, __ATOMIC_RELEASE);
 		break;
 	}
 	default:
@@ -1015,8 +1198,22 @@ void startThread(void *, wait_result_t) {
 		if (conduit == 0 && (dsp || soccp)) gIpcc = ml_io_map(kIpcc, 0x1000);
 		gDsp = gIpcc && dsp;
 		gSoccp = gIpcc && soccp;
-		gBoard.wake_spi_count = gIpcc ? 2 : 1;
 		gHoldCall = thread_call_allocate(holdEnd, nullptr);
+	}
+	{
+		uint32_t pogoRequested = 0, lidMode = 1;
+		pogoWake = (conduit == 0) &&
+		    PE_parse_boot_argn("pogo-w", &pogoRequested, sizeof(pogoRequested)) && pogoRequested == 1u &&
+		    iceland_pogo_sleep_prepare && iceland_pogo_sleep_check && iceland_pogo_sleep_restore;
+		(void)PE_parse_boot_argn("pogo-lid", &lidMode, sizeof(lidMode));
+		lidAttached = pogoWake && lidMode == 1u && lidAttach();
+		uint32_t nSpis = 0;
+		gWakeSpis[nSpis++] = kPowerIntid;
+		if (gIpcc) gWakeSpis[nSpis++] = kIpccIntid;
+		if (pogoWake) gWakeSpis[nSpis++] = kPogoWakeIntid;
+		if (lidAttached) gWakeSpis[nSpis++] = IcelandLid::intid;
+		gBoard.wake_spis = gWakeSpis;
+		gBoard.wake_spi_count = nSpis;
 	}
 	const int rc = platform_sleep_register(&gBoard);
 	if (rc != 0) {IOLog("icesleep: platform sleep refused the board (%d)\n", rc); return;}
@@ -1029,15 +1226,32 @@ void startThread(void *, wait_result_t) {
 		    gD->backstop, gD->cycles);
 	}
 	IONotifier *notifier = nullptr;
+	IONotifier *capNotifier = nullptr;
 	for (unsigned tries = 0; tries <= 240 && !notifier; tries++) {
-		if (IOService::getPMRootDomain()) notifier = registerSleepWakeInterest(sleepWake, nullptr, nullptr);
+		if (IOService::getPMRootDomain()) {
+			notifier = registerSleepWakeInterest(sleepWake, nullptr, nullptr);
+			capNotifier = registerPrioritySleepWakeInterest(capabilityChange, nullptr, nullptr);
+		}
 		if (!notifier) IOSleep(250);
 	}
+	(void)capNotifier;
 	IOLog("icesleep: board: power key %s (SPI %u, intid %u; PON APID %u, PDC %#x)%s%s; timer %u s; TLMM pass %s; watchdog tick "
-	    "10 s; adsp %s, soccp %s (IPCC intid %u); %s\n", gKey ? "armed at sleep" : "NO", kPowerIntid - 32, kPowerIntid, gPonApid,
-	    gPdcVer, gKey ? "" : ": ", gKey ? "" : keyProblem, platform_sleep_wake_after(), gTlmmPass ? "on" : "off",
-	    gDsp ? "yes" : "no", gSoccp ? "yes" : "no", kIpccIntid, notifier ? "sleep/wake interest registered" : "NO sleep/wake interest");
-	if (PE_parse_boot_argn("sleep-test-after", &test, sizeof(test)) && test != 0) {gTest = true; sleepTest(test);}
+	    "10 s; adsp %s, soccp %s (IPCC intid %u); pogo-w %s, lid %s (reject %#x); %s\n", gKey ? "armed at sleep" : "NO",
+	    kPowerIntid - 32, kPowerIntid, gPonApid, gPdcVer, gKey ? "" : ": ", gKey ? "" : keyProblem,
+	    platform_sleep_wake_after(), gTlmmPass ? "on" : "off", gDsp ? "yes" : "no", gSoccp ? "yes" : "no", kIpccIntid,
+	    pogoWake ? "on" : "off", lidAttached ? "attached" : "off", lidReject,
+	    notifier ? "sleep/wake interest registered" : "NO sleep/wake interest");
+	if (PE_parse_boot_argn("sleep-test-after", &test, sizeof(test)) && test != 0) {
+		gTest = true;
+		if (pogoWake) {
+			thread_t lidTh = THREAD_NULL;
+			if (kernel_thread_start([](void *, wait_result_t) { lidWorker(); }, nullptr, &lidTh) == KERN_SUCCESS)
+				thread_deallocate(lidTh);
+		}
+		sleepTest(test);
+	} else if (pogoWake) {
+		lidWorker();
+	}
 }
 }  // namespace
 
@@ -1058,4 +1272,84 @@ hakios_iceland_sleep_swallow(int pressed)
 	if (!gSwallow) return 0;
 	if (!pressed) gSwallow = 0;
 	return 1;
+}
+
+extern "C" int
+armcpu_sleep_psci_control(int op, uint32_t arg)
+{
+	(void)op;
+	(void)arg;
+	return gD ? 1 : 0;
+}
+
+extern "C" bool
+iceland_lid_closed(void)
+{
+	return __atomic_load_n(&lidState, __ATOMIC_ACQUIRE) == IcelandLid::Closed;
+}
+
+extern "C" bool
+iceland_sleep_is_dark_charge(void)
+{
+	return __atomic_load_n(&gDarkChargeStandby, __ATOMIC_ACQUIRE) != 0u;
+}
+
+extern "C" bool
+iceland_sleep_try_enter_dark_charge(void)
+{
+	if (!iceland_supervooc_want_standby_charge || !iceland_supervooc_want_standby_charge()) {
+		return false;
+	}
+	__atomic_store_n(&gDarkChargeStandby, 1u, __ATOMIC_RELEASE);
+	gDarkChargeIdleSinceMs = 0;
+	(void)hakios_iceland_backlight_clamshell_dark(1);
+	if (iceland_touch_sleep) iceland_touch_sleep(true);
+	IOLog("icesleep: SuperVOOC active -> screen-off fast-charge standby (67W CP kept alive)\n");
+	return true;
+}
+
+extern "C" void
+iceland_sleep_exit_dark_charge(const char *reason)
+{
+	if (__atomic_exchange_n(&gDarkChargeStandby, 0u, __ATOMIC_ACQ_REL) == 0u) {
+		return;
+	}
+	gDarkChargeIdleSinceMs = 0;
+	(void)hakios_iceland_backlight_clamshell_dark(0);
+	if (iceland_touch_sleep) iceland_touch_sleep(false);
+	if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+		root->requestUserActive(root, reason ? reason : "iceland power key");
+	}
+	IOLog("icesleep: exited SuperVOOC screen-off standby (%s)\n", reason ? reason : "wake");
+}
+
+extern "C" void
+iceland_sleep_supervooc_tick(bool wantStandbyCharge)
+{
+	if (__atomic_load_n(&gDarkChargeStandby, __ATOMIC_ACQUIRE) == 0u) {
+		gDarkChargeIdleSinceMs = 0;
+		return;
+	}
+	if (wantStandbyCharge) {
+		gDarkChargeIdleSinceMs = 0;
+		return;
+	}
+	const uint64_t now = sleepNowMs();
+	if (gDarkChargeIdleSinceMs == 0) {
+		gDarkChargeIdleSinceMs = now;
+		return;
+	}
+	if ((now - gDarkChargeIdleSinceMs) < 2500ULL) {
+		return;
+	}
+	if (__atomic_exchange_n(&gDarkChargeStandby, 0u, __ATOMIC_ACQ_REL) != 0u) {
+		gDarkChargeIdleSinceMs = 0;
+		IOLog("icesleep: SuperVOOC standby finished/unplugged -> entering deep sleep\n");
+		if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+			root->receivePowerNotification(kIOPMSleepNow);
+		} else {
+			(void)hakios_iceland_backlight_clamshell_dark(0);
+			if (iceland_touch_sleep) iceland_touch_sleep(false);
+		}
+	}
 }

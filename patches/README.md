@@ -15,7 +15,7 @@ the base files the kernel removes (the Xiaomi 15 drivers of the dada layer, SIZE
 exactly one patch, so the patches are independent. New files are in `drivers/xnu/`, not here. Base + `drivers/xnu/`
 + this series is checked identical to the source tree (less the excluded generated bindings).
 
-This kernel is **`wave729-26C91` (`ad964258`, `install-7.29-sipoff`)**: Wave 7.27 (**macOS 27.3.1 / `26C91`**) on top of
+This kernel is **`wave733-26C91` (`1c542d15`, `install-7.33-sipoff`)**: Wave 7.27 (**macOS 27.3.1 / `26C91`**) on top of
 `install-7.26-sipoff` (`b4997773`, kept in history at `3eb90822`): 632/632 `26C91` Native ABI bindings + upstream
 `darwin26-launch-constraint-kpi` for `26C91` AMFI + `ss-w727` `iceos_slot=2` zero-GPT-touch A/B slot-B root windows.
 

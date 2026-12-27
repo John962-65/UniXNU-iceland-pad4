@@ -3,14 +3,20 @@
 #pragma once
 #include <string.h>
 #include "PogoPointer.h"
+#include "PogoWake.h"
+
+extern "C" bool iceland_sleep_is_dark_charge(void);
+extern "C" void iceland_sleep_exit_dark_charge(const char *reason);
 
 extern "C" int iceland_pogo_report(const uint8_t *keys);
 extern "C" int iceland_pogo_consumer(uint8_t bits);
-extern "C" int hakios_iceland_backlight_step(int steps);
+extern "C" void iceland_backlight_step(int step);
 
 namespace {
 
 uint64_t nowMs();
+bool suppressWakeReport(unsigned cmd, const uint8_t *payload, unsigned length);
+bool blockPogoInput();
 
 constexpr uint8_t kSync = 0x55u;
 constexpr uint8_t kStart = 0xf1u;
@@ -143,7 +149,7 @@ void mediaReport(Parser &p, const uint8_t *data) {
             p.consumer = bits;
     }
     if (step && step != p.brightness) {
-        (void)hakios_iceland_backlight_step(step);
+        iceland_backlight_step(step);
         p.nextRepeat = p.lastMedia + 450;
     }
     p.brightness = step;
@@ -208,10 +214,24 @@ void finishFrame(Parser &parser) {
     }
     if (src == kAddrKbd && frame[2] == kAddrPad) {
         parser.lastRx = nowMs();
+        if (suppressWakeReport(cmd, frame + 5, payloadLength)) return;
+        if (cmd >= 1 && cmd <= 3 && blockPogoInput()) return;
+        if (iceland_sleep_is_dark_charge() && PogoWakeFilter::input(frame + 5,payloadLength,cmd)) {
+            iceland_sleep_exit_dark_charge("iceland pogo");
+            return;
+        }
         if (cmd == 0x01u && payloadLength >= 8u) {
             parser.keyFrames++;
             parser.shortcut = 0;
-            sendKeys(parser, frame + 5);
+            // OPD2513 legends: Alt/cmd next to space, four squares/option
+            // outside it. Swap HID Alt and GUI on each side only for physical
+            // key reports. Media shortcuts already use macOS modifiers.
+            uint8_t keys[8];
+            memcpy(keys, frame + 5, sizeof(keys));
+            const uint8_t mods = keys[0];
+            constexpr uint8_t alt = 0x44, gui = 0x88;
+            keys[0] = (mods & ~(alt | gui)) | ((mods & alt) << 1) | ((mods & gui) >> 1);
+            sendKeys(parser, keys);
         } else if (cmd == 0x02u && payloadLength >= 4u) {
             ++parser.mediaFrames;
             mediaReport(parser, frame + 5);

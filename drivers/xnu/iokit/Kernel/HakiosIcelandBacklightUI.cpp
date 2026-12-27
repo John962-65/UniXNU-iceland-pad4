@@ -338,6 +338,7 @@ HakiosIcelandBacklightUIStart(IOService *provider)
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSCollectionIterator.h>
 #include <libkern/c++/OSSymbol.h>
+#include <libkern/c++/OSString.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include "MiniDrivers.h"
@@ -345,6 +346,12 @@ HakiosIcelandBacklightUIStart(IOService *provider)
 extern "C" {
 int hakios_iceland_backlight_set(uint32_t level);
 uint32_t hakios_iceland_backlight_level(void);
+extern volatile uint32_t iceland_perf_mode;
+extern volatile uint32_t iceland_thermal_unlock;
+int iceland_dpu_dfps_set(uint32_t hz);
+void iceland_dpu_dfps_stat(char *out, uint32_t out_sz);
+int iceland_dpu_ov_enable_set(int en);
+void iceland_dpu_ov_stat(char *out, uint32_t out_sz);
 void native_wait_for_launchd(const char *who);          /* iokit/Native/GopFramebuffer/NativeGopDisplayProbe.cpp */
 void proc_selfname(char *, int);
 int proc_selfpid(void);
@@ -517,6 +524,80 @@ IcelandBacklight::setProperties(OSObject *properties)
 			strlcat(keys, " ", sizeof(keys));
 		}
 		OSSafeReleaseNULL(it);
+	}
+	if (OSObject *oPm = dict->getObject("perf-mode")) {
+		uint32_t val = 1u;
+		if (OSNumber *nPm = OSDynamicCast(OSNumber, oPm)) {
+			val = nPm->unsigned32BitValue();
+		} else if (OSString *sPm = OSDynamicCast(OSString, oPm)) {
+			const char *c = sPm->getCStringNoCopy();
+			if (c && c[0] >= '0' && c[0] <= '3') val = (uint32_t)(c[0] - '0');
+		}
+		if (val > 3u) val = 3u;
+		__atomic_store_n(&iceland_perf_mode, val, __ATOMIC_RELEASE);
+		const uint32_t tu = (val >= 3u) ? 1u : 0u;
+		__atomic_store_n(&iceland_thermal_unlock, tu, __ATOMIC_RELEASE);
+		char buf[4] = { (char)('0' + val), '\0', '\0', '\0' };
+		setProperty("perf-mode-res", buf);
+		setProperty("thermal-unlock-res", tu ? "1" : "0");
+		IOLog("iceperf: IOKit perf-mode=%u thermal-unlock=%u\n", val, tu);
+		return kIOReturnSuccess;
+	}
+	if (OSObject *oTu = dict->getObject("thermal-unlock")) {
+		uint32_t val = 0u;
+		if (OSNumber *nTu = OSDynamicCast(OSNumber, oTu)) {
+			val = nTu->unsigned32BitValue() ? 1u : 0u;
+		} else if (OSString *sTu = OSDynamicCast(OSString, oTu)) {
+			const char *c = sTu->getCStringNoCopy();
+			if (c && c[0] == '1') val = 1u;
+		}
+		__atomic_store_n(&iceland_thermal_unlock, val, __ATOMIC_RELEASE);
+		setProperty("thermal-unlock-res", val ? "1" : "0");
+		IOLog("iceperf: IOKit thermal-unlock=%u\n", val);
+		return kIOReturnSuccess;
+	}
+	if (OSObject *oHz = dict->getObject("dpu-dfps-set")) {
+		uint32_t hz = 0u;
+		if (OSNumber *nHz = OSDynamicCast(OSNumber, oHz)) {
+			hz = nHz->unsigned32BitValue();
+		} else if (OSString *sHz = OSDynamicCast(OSString, oHz)) {
+			const char *c = sHz->getCStringNoCopy();
+			if (c) {
+				while (*c >= '0' && *c <= '9') { hz = hz * 10u + (uint32_t)(*c - '0'); c++; }
+			}
+		}
+		int rc = iceland_dpu_dfps_set(hz);
+		char res[128] = {0};
+		iceland_dpu_dfps_stat(res, sizeof(res));
+		setProperty("dpu-dfps-res", res[0] ? res : "off");
+		IOLog("icedpu: IOKit dpu-dfps-set=%u rc=%d (%s)\n", hz, rc, res);
+		return rc == 0 ? kIOReturnSuccess : kIOReturnBadArgument;
+	}
+	if (dict->getObject("dpu-dfps-stat")) {
+		char res[128] = {0};
+		iceland_dpu_dfps_stat(res, sizeof(res));
+		setProperty("dpu-dfps-res", res[0] ? res : "off");
+		return kIOReturnSuccess;
+	}
+	if (OSObject *oOv = dict->getObject("dpu-layer1-en")) {
+		int val = 0;
+		if (OSNumber *nOv = OSDynamicCast(OSNumber, oOv)) {
+			val = nOv->unsigned32BitValue() ? 1 : 0;
+		} else if (OSString *sOv = OSDynamicCast(OSString, oOv)) {
+			const char *c = sOv->getCStringNoCopy();
+			if (c && c[0] == '1') val = 1;
+		}
+		(void)iceland_dpu_ov_enable_set(val);
+		char res[160] = {0};
+		iceland_dpu_ov_stat(res, sizeof(res));
+		setProperty("dpu-layer1-res", res[0] ? res : "off");
+		return kIOReturnSuccess;
+	}
+	if (dict->getObject("dpu-layer1-stat")) {
+		char res[160] = {0};
+		iceland_dpu_ov_stat(res, sizeof(res));
+		setProperty("dpu-layer1-res", res[0] ? res : "off");
+		return kIOReturnSuccess;
 	}
 	nits = OSDynamicCast(OSNumber, dict->getObject("brightness-nits"));
 	value = OSDynamicCast(OSNumber, dict->getObject("brightness"));

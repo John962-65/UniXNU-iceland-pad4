@@ -1026,6 +1026,13 @@ batt_glink_waiting(void)
 }
 
 /* the channel pumped for `ms` (a sleep that keeps reading what the SoCCP sends) */
+/* Wave 7.32 (UniXNU-iceland SuperVOOC bridge): live battery state + synchronous OEM set via battmgr thread */
+static volatile int32_t gLiveSoc = -1, gLiveVbatMv = 0, gLiveIbatMa = 0;
+static volatile int32_t gLiveTempC = 25, gLiveUsbType = 0, gLiveVbusMv = 0, gLivePdSvooc = 0;
+static volatile uint32_t gExtOemPending, gExtOemProp, gExtOemVal, gExtOemDoneSeq;
+static volatile int32_t gExtOemRc;
+static void battmgr_service_ext_oem(void);
+
 static void
 wait_pumping(uint32_t ms)
 {
@@ -1037,6 +1044,9 @@ wait_pumping(uint32_t ms)
 			uint64_t ns = 0;
 
 			pump();
+			if (usbh_top_wait && __atomic_load_n(&gExtOemPending, __ATOMIC_ACQUIRE) != 0u) {
+				battmgr_service_ext_oem();
+			}
 			if (usbh_bits != 0) {
 				usbh_service();
 				if (usbh_top_wait) {
@@ -1051,11 +1061,16 @@ wait_pumping(uint32_t ms)
 				sleep_ms(10);   /* (it fell back to polling inside this wait: the 10 ms steps again) */
 				continue;
 			}
-			hakios_iceland_ipcc_batt_wait(ms - (uint32_t)(ns / 1000000), batt_glink_waiting);
+			uint32_t rem = ms - (uint32_t)(ns / 1000000);
+			if (usbh_top_wait && rem > 100u) rem = 100u;
+			hakios_iceland_ipcc_batt_wait(rem, batt_glink_waiting);
 		}
 	}
 	for (uint32_t t = 0; t < ms; t += 10) {
 		pump();
+		if (usbh_top_wait && __atomic_load_n(&gExtOemPending, __ATOMIC_ACQUIRE) != 0u) {
+			battmgr_service_ext_oem();
+		}
 		if (usbh_bits != 0) {
 			usbh_service();         /* lane E (iceusbh=): its queued UCSI / PAN messages */
 			if (usbh_top_wait) {
@@ -1454,6 +1469,14 @@ read_state(struct icechg_state *s, uint32_t *icl_ua, uint32_t *fcc_ma, uint32_t 
 	}
 	*fcc_ma = get_property(OP_BAT_PROPERTY_GET, BATT_CHG_CTRL_LIM, &v) ? v / 1000 : 0;
 	*usb_type = get_property(OP_USB_PROPERTY_GET, USB_TYPE, &v) ? v : 0;
+	if (have) {
+		__atomic_store_n(&gLiveSoc, (int32_t)(LESSER(gauge[3], 10000u) / 100u), __ATOMIC_RELEASE);
+		__atomic_store_n(&gLiveVbatMv, (int32_t)gauge[2], __ATOMIC_RELEASE);
+		__atomic_store_n(&gLiveIbatMa, (int32_t)gauge[1], __ATOMIC_RELEASE);
+		__atomic_store_n(&gLiveTempC, (int32_t)gauge[0] / 10, __ATOMIC_RELEASE);
+		__atomic_store_n(&gLiveUsbType, (int32_t)(*usb_type), __ATOMIC_RELEASE);
+		__atomic_store_n(&gLiveVbusMv, (int32_t)s->vbus_mv, __ATOMIC_RELEASE);
+	}
 	s->have = have;
 	s->hold = chg.low || chg.stopped;
 	s->tried_9v = chg.ours_9v || chg.failed_9v;
@@ -2333,6 +2356,20 @@ battery_round(unsigned round)
 		b.usb_type = have_adapter ? (int32_t)usb_type_of(adapter) : 0;
 		b.usb_voltage_uv = have_v ? (int32_t)usb_uv : 0;
 		b.usb_current_ua = have_i ? (int32_t)usb_ua : 0;
+	}
+	{
+		uint32_t raw_usb_type = 0, pd_svooc = 0;
+		if (b.external) {
+			(void)get_property(OP_USB_PROPERTY_GET, USB_TYPE, &raw_usb_type);
+			(void)get_property(OP_OPLUS_GET, 0x79u, &pd_svooc);
+		}
+		__atomic_store_n(&gLiveSoc, (int32_t)(LESSER(g[3], 10000u) / 100u), __ATOMIC_RELEASE);
+		__atomic_store_n(&gLiveVbatMv, (int32_t)g[2], __ATOMIC_RELEASE);
+		__atomic_store_n(&gLiveIbatMa, (int32_t)g[1], __ATOMIC_RELEASE);
+		__atomic_store_n(&gLiveTempC, (int32_t)g[0] / 10, __ATOMIC_RELEASE);
+		__atomic_store_n(&gLiveUsbType, b.external ? (int32_t)(raw_usb_type ? raw_usb_type : b.usb_type) : 0, __ATOMIC_RELEASE);
+		__atomic_store_n(&gLiveVbusMv, (b.external && have_v) ? (int32_t)(usb_uv / 1000u) : 0, __ATOMIC_RELEASE);
+		__atomic_store_n(&gLivePdSvooc, b.external ? (int32_t)pd_svooc : 0, __ATOMIC_RELEASE);
 	}
 	if (icebat_hlth) {
 		/*
@@ -3249,4 +3286,99 @@ hakios_iceland_battery_init(void)
 	if (kernel_thread_start(icebatt_thread, (void *)(uintptr_t)stage, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
+}
+
+static void
+battmgr_service_ext_oem(void)
+{
+	if (__atomic_load_n(&gExtOemPending, __ATOMIC_ACQUIRE) == 0u) {
+		return;
+	}
+	uint32_t prop = __atomic_load_n(&gExtOemProp, __ATOMIC_ACQUIRE);
+	uint32_t val = __atomic_load_n(&gExtOemVal, __ATOMIC_ACQUIRE);
+	uint32_t q[6] = { OWNER_BATTMGR, TYPE_REQUEST, OP_OPLUS_SET, 0, prop, val };
+	int32_t rc = -5;
+	if (open && !broken && request(q, sizeof(q), OP_OPLUS_SET, 800)) {
+		rc = (answer_length == 24) ? (int32_t)(*(uint32_t *)(answer + 20)) : 0;
+	}
+	__atomic_store_n(&gExtOemRc, rc, __ATOMIC_RELEASE);
+	__atomic_store_n(&gExtOemPending, 0u, __ATOMIC_RELEASE);
+	__atomic_fetch_add(&gExtOemDoneSeq, 1u, __ATOMIC_RELEASE);
+}
+
+int iceland_battmgr_oem_set_sync(uint32_t prop, uint32_t val, int32_t *out_rc);
+int iceland_battmgr_get_live_state(int *out_soc, int *out_vbat_mv, int *out_ibat_ma,
+    int *out_temp_c, int *out_usb_type, int *out_vbus_mv);
+int iceland_battmgr_is_pd_svooc(void);
+void iceland_battmgr_prepare_sleep_fastcharge(void);
+
+int
+iceland_battmgr_oem_set_sync(uint32_t prop, uint32_t val, int32_t *out_rc)
+{
+	if (out_rc) *out_rc = -11;
+	if (!open || broken) return -19;
+	for (unsigned t = 0; t < 30u; ++t) {
+		if (__atomic_load_n(&gExtOemPending, __ATOMIC_ACQUIRE) == 0u) break;
+		sleep_ms(10);
+	}
+	if (__atomic_load_n(&gExtOemPending, __ATOMIC_ACQUIRE) != 0u) return -16;
+	const uint32_t seqBefore = __atomic_load_n(&gExtOemDoneSeq, __ATOMIC_ACQUIRE);
+	__atomic_store_n(&gExtOemProp, prop, __ATOMIC_RELEASE);
+	__atomic_store_n(&gExtOemVal, val, __ATOMIC_RELEASE);
+	__atomic_store_n(&gExtOemPending, 1u, __ATOMIC_RELEASE);
+	for (unsigned t = 0; t < 70u; ++t) {
+		if (__atomic_load_n(&gExtOemDoneSeq, __ATOMIC_ACQUIRE) != seqBefore) {
+			const int32_t rc = __atomic_load_n(&gExtOemRc, __ATOMIC_ACQUIRE);
+			if (out_rc) *out_rc = rc;
+			return (rc == 0) ? 0 : -5;
+		}
+		sleep_ms(10);
+	}
+	__atomic_store_n(&gExtOemPending, 0u, __ATOMIC_RELEASE);
+	if (out_rc) *out_rc = -60;
+	return -60;
+}
+
+int
+iceland_battmgr_get_live_state(int *out_soc, int *out_vbat_mv, int *out_ibat_ma,
+    int *out_temp_c, int *out_usb_type, int *out_vbus_mv)
+{
+	const int soc = (int)__atomic_load_n(&gLiveSoc, __ATOMIC_ACQUIRE);
+	if (soc < 0) return -11;
+	if (out_soc)      *out_soc      = soc;
+	if (out_vbat_mv)  *out_vbat_mv  = (int)__atomic_load_n(&gLiveVbatMv, __ATOMIC_ACQUIRE);
+	if (out_ibat_ma)  *out_ibat_ma  = (int)__atomic_load_n(&gLiveIbatMa, __ATOMIC_ACQUIRE);
+	if (out_temp_c)   *out_temp_c   = (int)__atomic_load_n(&gLiveTempC, __ATOMIC_ACQUIRE);
+	if (out_usb_type) *out_usb_type = (int)__atomic_load_n(&gLiveUsbType, __ATOMIC_ACQUIRE);
+	if (out_vbus_mv)  *out_vbus_mv  = (int)__atomic_load_n(&gLiveVbusMv, __ATOMIC_ACQUIRE);
+	return 0;
+}
+
+int
+iceland_battmgr_is_pd_svooc(void)
+{
+	return (int)__atomic_load_n(&gLivePdSvooc, __ATOMIC_ACQUIRE);
+}
+
+void
+iceland_battmgr_prepare_sleep_fastcharge(void)
+{
+	const int32_t vbusMv  = __atomic_load_n(&gLiveVbusMv, __ATOMIC_ACQUIRE);
+	const int32_t vbatMv  = __atomic_load_n(&gLiveVbatMv, __ATOMIC_ACQUIRE);
+	const int32_t tempC   = __atomic_load_n(&gLiveTempC, __ATOMIC_ACQUIRE);
+	const int32_t usbType = __atomic_load_n(&gLiveUsbType, __ATOMIC_ACQUIRE);
+	const int32_t pdSvooc = __atomic_load_n(&gLivePdSvooc, __ATOMIC_ACQUIRE);
+	const int32_t soc     = __atomic_load_n(&gLiveSoc, __ATOMIC_ACQUIRE);
+	if (vbusMv <= 4200 || vb.on || tempC < 10 || tempC > 45 || vbatMv >= 4520) {
+		return;
+	}
+	int32_t rcEn = -99, rcFcc = -99, rcPd = -99;
+	(void)iceland_battmgr_oem_set_sync(OPLUS_CHG_EN, 1u, &rcEn);
+	const bool isPdCapable = (usbType >= 6 || pdSvooc > 0);
+	(void)iceland_battmgr_oem_set_sync(OPLUS_SET_FCC, isPdCapable ? 5000000u : 3000000u, &rcFcc);
+	if (isPdCapable && vbusMv < 7500) {
+		(void)iceland_battmgr_oem_set_sync(OPLUS_SET_PDO, 9000u, &rcPd);
+	}
+	say("charger: sleep fast-charge handoff (usb=%d pdSvooc=%d vbus=%dmV vbat=%dmV soc=%d%% rc=%d/%d/%d)\n",
+	    usbType, pdSvooc, vbusMv, vbatMv, soc, rcEn, rcFcc, rcPd);
 }

@@ -1114,6 +1114,79 @@ static volatile bool tsens_sysctl_on;
 
 SYSCTL_NODE(_hw, OID_AUTO, iceland, CTLFLAG_RD | CTLFLAG_LOCKED, 0,"iceland platform values");
 
+/* Wave 7.32 (UniXNU-iceland ae02a6b): 4-tier Performance Mode (0=PowerSave, 1=Balanced, 2=Performance, 3=Extreme) + Thermal Unlock */
+volatile uint32_t iceland_perf_mode = 1u;
+volatile uint32_t iceland_thermal_unlock = 0u;
+
+static int
+sysctl_ice_perf_mode SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	uint32_t val = __atomic_load_n(&iceland_perf_mode, __ATOMIC_ACQUIRE);
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val > 3u) val = 3u;
+	__atomic_store_n(&iceland_perf_mode, val, __ATOMIC_RELEASE);
+	__atomic_store_n(&iceland_thermal_unlock, val >= 3u ? 1u : 0u, __ATOMIC_RELEASE);
+	say("perf-mode: %u (thermal_unlock=%u)\n", val, val >= 3u ? 1u : 0u);
+	return 0;
+}
+
+static int
+sysctl_ice_thermal_unlock SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	uint32_t val = __atomic_load_n(&iceland_thermal_unlock, __ATOMIC_ACQUIRE);
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	val = val ? 1u : 0u;
+	__atomic_store_n(&iceland_thermal_unlock, val, __ATOMIC_RELEASE);
+	say("thermal-unlock: %u\n", val);
+	return 0;
+}
+
+SYSCTL_PROC(_hw_iceland, OID_AUTO, perf_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY,
+    0, 0, sysctl_ice_perf_mode, "IU", "Performance mode (0=PowerSave 1=Balanced 2=Performance 3=Extreme)");
+SYSCTL_PROC(_hw_iceland, OID_AUTO, thermal_unlock, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY,
+    0, 0, sysctl_ice_thermal_unlock, "IU", "Soft thermal wall unlock (0=normal 1=unlocked, hard safety kept)");
+
+/* W733: Prime 4.608 GHz turbo boost hits & live PadMonitor/PadFpsHud CPU telemetry */
+static volatile uint32_t cpu_turbo_hits = 0u;
+static volatile uint32_t cpu_live_util[DOMAINS_MAX];
+static int
+sysctl_ice_cpu_turbo_hits SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	uint32_t v = __atomic_load_n(&cpu_turbo_hits, __ATOMIC_RELAXED);
+	return SYSCTL_OUT(req, &v, sizeof(v));
+}
+SYSCTL_PROC(_hw_iceland, OID_AUTO, cpu_turbo_hits, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_ice_cpu_turbo_hits, "IU", "Prime-cluster 4.608 GHz turbo boost ticks");
+
+void iceland_cpu_telemetry(uint32_t out[8]);
+void
+iceland_cpu_telemetry(uint32_t out[8])
+{
+	/* out: [0]=M_MHz [1]=M_MaxMHz [2]=M_UtilPct [3]=M_TempDeciC [4]=P_MHz [5]=P_MaxMHz [6]=P_UtilPct [7]=P_TempDeciC */
+	for (uint32_t d = 0; d < 2; d++) {
+		uint32_t cur_mhz = 0, max_mhz = (d == 0 ? 3628u : 4608u);
+		if (d < DOMAINS_MAX && dom[d].levels > 0) {
+			uint32_t lv = __atomic_load_n(&gov_level[d], __ATOMIC_RELAXED);
+			if (lv >= dom[d].levels) lv = dom[d].levels - 1;
+			cur_mhz = dom[d].khz[lv] / 1000u;
+			max_mhz = dom[d].khz[dom[d].levels - 1] / 1000u;
+		}
+		out[d * 4 + 0] = cur_mhz;
+		out[d * 4 + 1] = max_mhz;
+		out[d * 4 + 2] = __atomic_load_n(&cpu_live_util[d], __ATOMIC_RELAXED);
+		out[d * 4 + 3] = (uint32_t)(int32_t)temp_now_deci[d];
+	}
+}
+
 static int
 sysctl_ice_tsens SYSCTL_HANDLER_ARGS
 {
@@ -1914,6 +1987,18 @@ governor(uint32_t domains)
 			thread_deallocate(th);
 		}
 	}
+	{
+		uint32_t pm = 1u, tu = 0u;
+		if (PE_parse_boot_argn("perf-mode", &pm, sizeof(pm)) || PE_parse_boot_argn("iceperf_mode", &pm, sizeof(pm))) {
+			if (pm > 3u) pm = 3u;
+			__atomic_store_n(&iceland_perf_mode, pm, __ATOMIC_RELEASE);
+			if (pm >= 3u) tu = 1u;
+		}
+		if (PE_parse_boot_argn("thermal-unlock", &tu, sizeof(tu))) {
+			tu = tu ? 1u : 0u;
+		}
+		__atomic_store_n(&iceland_thermal_unlock, tu, __ATOMIC_RELEASE);
+	}
 	(void)PE_parse_boot_argn("icecpu_toohot", &too_hot_deci, sizeof(too_hot_deci));
 	if (too_hot_deci > 2000 || capstart_deci >= too_hot_deci) {
 		say("thermal: refused (icecpu_toohot %u: above %u, at most 2000): default %u\n", too_hot_deci, capstart_deci,
@@ -2060,7 +2145,12 @@ governor(uint32_t domains)
 			    "brings it back)\n", b);
 		}
 	}
-	turbo = hakios_eld_word("icecpu_turbo", 0x200, 1, 0);
+	/* W733: Default Prime-core 4.608 GHz turbo ON (icecpu_turbo=0 disables); dynamically gated by perf-mode & TSENS */
+	{
+		uint32_t turbo_arg = 1;
+		(void)PE_parse_boot_argn("icecpu_turbo", &turbo_arg, sizeof(turbo_arg));
+		turbo = turbo_arg != 0 ? 1 : 0;
+	}
 	lmh = turbo != 0 ? 1 : hakios_eld_word("icecpu_lmh", 0x100, 1, 0);
 	nanoseconds_to_absolutetime(NSEC_PER_SEC, &sec_abs);
 	for (uint32_t d = 0; d < domains; d++) {
@@ -2752,13 +2842,17 @@ governor(uint32_t domains)
 						say("bootcap: d%u at %d.%d C: level %u\n", d, t / 10, t % 10, sticky[d]);
 					}
 				}
+				const uint32_t pm_t = __atomic_load_n(&iceland_perf_mode, __ATOMIC_RELAXED);
+				const uint32_t tu_t = __atomic_load_n(&iceland_thermal_unlock, __ATOMIC_RELAXED);
+				const uint32_t eff_capstart = (tu_t || pm_t >= 3u) ? 1010u : (pm_t == 2u ? 980u : capstart_deci);
+				const uint32_t eff_cool     = (tu_t || pm_t >= 3u) ?  950u : (pm_t == 2u ? 930u : cool_deci);
 				if (base) {
-					/* the default's rule, unchanged, on every fifth tick -- with icecpu_trips too */
+					/* the default's rule, unchanged in Balanced (mode 1); Performance/Extreme use Oryon Gen 3 curve */
 					if (t > (int32_t)too_hot_deci) {
 						cap[d] = 0;
-					} else if (t > (int32_t)capstart_deci) {
+					} else if (t > (int32_t)eff_capstart) {
 						cap[d] = cap[d] > 2 ? cap[d] - 2 : 0;
-					} else if (t < (int32_t)cool_deci && cap[d] < dom[d].top_sustained &&
+					} else if (t < (int32_t)eff_cool && cap[d] < dom[d].top_sustained &&
 					    now - last_rise[d] >= rise_interval) {
 						cap[d]++;               /* one level a second, not one a 100 ms check (G3) */
 						last_rise[d] = now;
@@ -2962,7 +3056,10 @@ governor(uint32_t domains)
 					}
 					if (gear_shell_deci > -1000) {
 						const int g = gears_step(gear, gear_shell_deci);
-						const int e = gears_eff(g, __atomic_load_n(&hakios_pm_lpm, __ATOMIC_RELAXED) != 0 ? 0 : gearoff);
+						const uint32_t pm_now = __atomic_load_n(&iceland_perf_mode, __ATOMIC_RELAXED);
+						const uint32_t pm_goff = (pm_now == 0u || __atomic_load_n(&hakios_pm_lpm, __ATOMIC_RELAXED) != 0) ? 0u :
+						    (pm_now >= 2u && gearoff < 4u) ? 4u : gearoff;
+						const int e = gears_eff(g, pm_goff);
 
 						if (g != gear || e != gear_eff) {
 							char s[16];
@@ -3139,11 +3236,12 @@ governor(uint32_t domains)
 			 */
 			lim = cap[d];
 			by = lim < dom[d].top_sustained ? BY_CAP : BY_NONE;
-			if (ceil_on != 0 && pceil[d] < lim) {
+			const uint32_t tu_lim = __atomic_load_n(&iceland_thermal_unlock, __ATOMIC_RELAXED);
+			if (ceil_on != 0 && tu_lim == 0u && pceil[d] < lim) {
 				lim = pceil[d];
 				by = BY_CEIL;
 			}
-			if (gears != 0 && gear_eff >= 3 && gear_level[d] < lim) {
+			if (gears != 0 && tu_lim == 0u && gear_eff >= 3 && gear_level[d] < lim) {
 				lim = gear_level[d];
 				by = BY_GEAR;
 			}
@@ -3155,8 +3253,9 @@ governor(uint32_t domains)
 				lim = storm_lv[d];              /* ELD1 icecpu_storm: the boot cap until the first touch */
 				by = BY_OTHER;
 			}
-			if (__atomic_load_n(&hakios_pm_lpm, __ATOMIC_RELAXED) != 0 && storm_lv[d] < lim) {
-				lim = storm_lv[d];              /* G3 icepm_lpm: macOS Low Power Mode ceiling (the storm levels) */
+			if ((__atomic_load_n(&hakios_pm_lpm, __ATOMIC_RELAXED) != 0 ||
+			    __atomic_load_n(&iceland_perf_mode, __ATOMIC_RELAXED) == 0u) && storm_lv[d] < lim) {
+				lim = storm_lv[d];              /* G3 icepm_lpm / W732 PowerSave (perf_mode=0): cool ceiling */
 				by = BY_OTHER;
 			}
 			if (startcap != 0 && (d == 0 ? startcap / 100 : startcap % 100) < lim) {
@@ -3164,10 +3263,18 @@ governor(uint32_t domains)
 				by = BY_START;                  /* P123-55 icecpu_startcap */
 			}
 			lim_by[d] = by;
-			/* ELD1 icecpu_turbo: the boost levels, only from the sustained ceiling, cool, loaded, never refused before */
-			if (turbo != 0 && turbo_ok >= 0 && d == 1 && lim == dom[d].top_sustained && dom[d].levels > lim + 1 &&
-			    !shutdown_latched && busiest[d] > 900 && temp_now_deci[d] > -1000 && temp_now_deci[d] < 700) {
-				lim = dom[d].levels - 1;
+			__atomic_store_n(&cpu_live_util[d], (uint32_t)(busiest[d] > 1000 ? 100 : busiest[d] / 10), __ATOMIC_RELAXED);
+			/* W733 Prime 4.608 GHz turbo: perf-mode gated (0=off, 1=<85C/85%, 2=<93C/80%, 3/unlock=<97C/75%) */
+			{
+				const uint32_t tpm = __atomic_load_n(&iceland_perf_mode, __ATOMIC_RELAXED);
+				const uint32_t ttu = __atomic_load_n(&iceland_thermal_unlock, __ATOMIC_RELAXED);
+				const int32_t tmax = (tpm >= 3u || ttu != 0u) ? 970 : (tpm == 2u ? 930 : 850);
+				const uint64_t tbusy = (tpm >= 3u || ttu != 0u) ? 750 : (tpm == 2u ? 800 : 850);
+				if (turbo != 0 && turbo_ok >= 0 && tpm != 0u && d == 1 && lim == dom[d].top_sustained && dom[d].levels > lim + 1 &&
+				    !shutdown_latched && busiest[d] > tbusy && temp_now_deci[d] > -1000 && temp_now_deci[d] < tmax) {
+					lim = dom[d].levels - 1;
+					__atomic_fetch_add(&cpu_turbo_hits, 1u, __ATOMIC_RELAXED);
+				}
 			}
 			limits[d] = lim;                        /* w5-thermal: icecpu_tstat=1's line shows it */
 			if (busiest[d] > 900 && want < 2 * khz) {
