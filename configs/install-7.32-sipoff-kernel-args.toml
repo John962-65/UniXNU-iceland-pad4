@@ -1,0 +1,12 @@
+# install-7.32-sipoff-args-tablet.toml (27 Dec 2026): Wave 7.32 production boot line (macOS 27.3.1 / 26C91).
+# Paired with kernel wave732-26C91 f1178d94 (W 445d78b2) + INSTALLCAND-731 (gpu.addon 8bceef63 / trustcache 7170d2c6):
+#   - Full UniXNU-iceland parity (38dd211, 27 Dec 2026) while keeping 100% of our Wave 7.31 stack:
+#     * P-cluster avoid_processor scheduler migration (sched_clutch.c) + 5s shutdown swapfile cap + WDT beat
+#     * Full Pogo cover keyboard/trackpad wake + Hall lid GPIO98 (INTID 240) clamshell sleep/wake (pogo-kbd=4 pogo-w=1)
+#     * Full 67W Dual-SC8547D SuperVOOC 2.0 + WCD939x USBSS mux + battmgr/USB guards + live kern.icesvooc + dark-charge standby
+#     * 4-tier perf-mode (0..3) & thermal-unlock (hw.iceland.perf_mode / hw.iceland.thermal_unlock + IOKit setProperties)
+#   - All verified Wave 7.31/7.30/7.29 gains intact: icedpu_pcc=0 (no blue hue), iceappleid=1, AWDL/AirDrop, Continuity BT,
+#     NMAdrenoMetal (5b5e2af2) + CoreFP + MusicBridge, SpeakerBoost 7.0 (opt-in iceamp_sboost=2), NT36536 D2W, 5 GHz Wi-Fi.
+[payload]
+size_mib = 240
+kernel_args = ["native-source-storage=1", "gpu-addon=1", "exec-log=0", "stderr-log=0", "iceusb=1", "icegpu=6", "icegpu_persist=1", "icegpu_metal=1", "iceagx_client=1", "gpu-addon-daemons=1", "agx-mac-profile=1", "ci-mps=0", "offline-legacy-gop=1", "iceset=10", "rtc-wait=1", "icehid=1", "icetouch=3", "icewl_root=8", "icessh=1", "iceautofix=1", "metal-flow=2", "ca-triple-buffer=1", "iceufs=4", "native-ufs-root=1", "iceufs_write=1", "data-persist=2", "iceufs_part=userdata", "iceos_slot=2", "agx-set=1", "iceeld=511", "icewi_ops=1", "icesnd_clkfirst=1", "icewdt_apple=1", "-wdt-no-iokit", "icedsp_stopfirst=1", "icedsp_fwatch=3", "icepanic_owner=1", "icesysctl_eagain=2", "iceufs_ah8=2", "iceufs_trimskip=30", "icedp=191", "icedp_s3=1", "icedp_out=3", "agx-xpevent=1", "agx-failsignal=1", "icekit3=59", "icedpa=79", "icegpu_uifloor=900", "winid=2", "agx-nmone=1", "icevideo=1", "icecsr_fs=1", "icewifi_dhcpfix=0", "iceusbh_t8=1", "iceappleid=1", "ctxoff=0", "icewifi_awdl=1", "iceiris_enc=1", "icewifi_scanask=1", "icewifi_live=1", "icewifi_5g=1", "icecpu_boostend=1", "icesnd_tone=2", "icetouch_d2w=1", "platform-sleep=1", "pogo-kbd=4", "pogo-w=1"]

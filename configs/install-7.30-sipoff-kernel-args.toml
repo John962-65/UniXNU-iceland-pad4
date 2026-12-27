@@ -1,0 +1,13 @@
+# install-7.30-sipoff-args-tablet.toml (27 Dec 2026): Wave 7.30 production boot line (macOS 27.3.1 / 26C91).
+# Paired with kernel wave730-26C91 893260fb + qcomiris-w730.o 931b1781 + ath12k-w727.o 878bce6d (W f5cd5033):
+#   - SM8850P DPU 13.0 DSPP hardware PCC (icedpu_pcc=1 default; Night Shift, vcgt, kern.icedpu_pcc, iceland-color)
+#   - Hardware cursor hide HW latch (#824) + 3 s VRR rest hold (icevrr_rest_ms=3000) + 100% BGRA zero-copy
+#   - NativeMetal persistent AIR shader disk cache ON (nm-disk-cache=0 dropped) + SkyLight log quiet (INSTALLCAND-730)
+#   - NT36536 Double-Tap to Wake (icetouch_d2w=1) + BT LE event flush queue (QcaBluetooth #12) + ADSP SMMU rollback (#808)
+#   - Per-queue GPU hang isolation (2ae812f9/4cd6dacb) + DP EDID reuse (#819) & 4-lane DP -> USB3 recovery (QcomDwc3 #6)
+#   - QcomIris AVE RTVC encoder IDs (ave.avc/ave.hevc) + atomic VtParavirt (#213) + sandboxed VideoToolbox plugin union
+#   - Apple Music/IDS/AirDrop owner-compat hooks (#190/0082) + opt-in SuperVOOC Stage-2 (icesvooc=2) & SpeakerBoost (iceamp_sboost=1)
+#   - Auto 5 GHz Wi-Fi (icewifi_5g=1) + all verified Wave 7.29 gains (6-amp bias, bass DSP tone=2, PD 27W, charge limit, AirPlay 4:2:0)
+[payload]
+size_mib = 240
+kernel_args = ["native-source-storage=1", "gpu-addon=1", "exec-log=0", "stderr-log=0", "iceusb=1", "icegpu=6", "icegpu_persist=1", "icegpu_metal=1", "iceagx_client=1", "gpu-addon-daemons=1", "agx-mac-profile=1", "ci-mps=0", "offline-legacy-gop=1", "iceset=10", "rtc-wait=1", "icehid=1", "icetouch=3", "icewl_root=8", "icessh=1", "iceautofix=1", "metal-flow=2", "ca-triple-buffer=1", "iceufs=4", "native-ufs-root=1", "iceufs_write=1", "data-persist=2", "iceufs_part=userdata", "iceos_slot=2", "agx-set=1", "iceeld=511", "icewi_ops=1", "icesnd_clkfirst=1", "icewdt_apple=1", "-wdt-no-iokit", "icedsp_stopfirst=1", "icedsp_fwatch=3", "icepanic_owner=1", "icesysctl_eagain=2", "iceufs_ah8=2", "iceufs_trimskip=30", "icedp=191", "icedp_s3=1", "icedp_out=3", "agx-xpevent=1", "agx-failsignal=1", "icekit3=59", "icedpa=79", "icegpu_uifloor=900", "winid=2", "agx-nmone=1", "icevideo=1", "icecsr_fs=1", "icewifi_dhcpfix=0", "iceusbh_t8=1", "iceappleid=1", "ctxoff=0", "icewifi_awdl=1", "iceiris_enc=1", "icewifi_scanask=1", "icewifi_live=1", "icewifi_5g=1", "icecpu_boostend=1", "icesnd_tone=2", "icetouch_d2w=1"]

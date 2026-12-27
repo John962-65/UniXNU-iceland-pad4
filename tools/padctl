@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# padctl — Zero-dependency Wave 7.33 live telemetry & hardware control CLI for OPD2513 macOS
+set -euo pipefail
+cmd="${1:-status}"
+case "$cmd" in
+  status)
+    echo "=== OPD2513 Wave 7.33 Live Telemetry ==="
+    sysctl -n hw.memsize 2>/dev/null | awk '{printf "Usable RAM:     %.2f GiB (%s bytes)\n", $1/1073741824, $1}'
+    echo "Perf Mode:      $(sysctl -n hw.iceland.perf_mode 2>/dev/null || echo n/a)  (0=PowerSave 1=Balanced 2=Performance 3=Extreme)"
+    echo "Thermal Unlock: $(sysctl -n hw.iceland.thermal_unlock 2>/dev/null || echo n/a)"
+    echo "Prime Turbo:    $(sysctl -n hw.iceland.cpu_turbo_hits 2>/dev/null || echo 0) boost ticks (4.608 GHz)"
+    echo "Display DFPS:   $(sysctl -n hw.iceland.dpu_dfps_hz 2>/dev/null || echo n/a) Hz"
+    echo "4-Layer HW OV:  $(sysctl -n hw.iceland.dpu_ov_stat 2>/dev/null || echo n/a)"
+    echo "SuperVOOC:      $(sysctl -n kern.icesvooc 2>/dev/null || echo n/a)"
+    echo "SpeakerBoost:   $(sysctl -n hw.iceland.sboost 2>/dev/null || echo n/a)"
+    echo "DPU PCC:        $(sysctl -n kern.icedpu_pcc 2>/dev/null || echo n/a)"
+    echo "--- IOPMPowerSource Live Sensors ---"
+    ioreg -r -c IOPMPowerSource 2>/dev/null | grep -E '"(CurrentCapacity|Voltage|InstantAmperage|Temperature|CpuMMHz|CpuPMHz|CpuMTempDeciC|CpuPTempDeciC|GpuMHz|GpuBusyPct|GpuTempDeciC|SuperVOOCWatts|SuperVOOCStage|PerfMode|ThermalUnlock)"' | sed 's/^[[:space:]]*/  /'
+    ;;
+  hz)
+    hz="${2:?Usage: padctl hz <60|90|120|144>}"
+    sudo sysctl -w "hw.iceland.dpu_dfps_hz=$hz"
+    ;;
+  perf)
+    m="${2:?Usage: padctl perf <0|1|2|3>}"
+    sudo sysctl -w "hw.iceland.perf_mode=$m"
+    ;;
+  ov)
+    v="${2:?Usage: padctl ov <0|1>}"
+    sudo sysctl -w "hw.iceland.dpu_ov_enable=$v"
+    ;;
+  *)
+    echo "Usage: padctl [status | hz <60|90|120|144> | perf <0|1|2|3> | ov <0|1>]"
+    exit 1
+    ;;
+esac

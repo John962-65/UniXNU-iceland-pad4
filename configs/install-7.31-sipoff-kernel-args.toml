@@ -1,0 +1,12 @@
+# install-7.31-sipoff-args-tablet.toml (27 Dec 2026): Wave 7.31 production boot line (macOS 27.3.1 / 26C91).
+# Paired with kernel wave731-26C91 6fd303c3 (W a9f505b0) + INSTALLCAND-731 (gpu.addon 8bceef63 / trustcache 7170d2c6):
+#   - Blue-hue fix: SM8850P DPU PCC defaulted OFF (icedpu_pcc=0), PCC_C zeroed, location-9 filter (b5b0201c)
+#   - Hardware Fidelity fixes: INTF1_OFF=0x18f000 (DSI0/DSI1 VRR lock) + AudioReach GC/LOW_LATENCY/GLOBAL_DEV/DIR_RX (bf59373d)
+#   - NMAdrenoMetal updated to opd2515 @ 5b5e2af2 (Ray Tracing / OpenCL / MTLBinaryArchive / AIR disk cache)
+#   - Apple Music FairPlay CoreFP Helper (unixnu-corefp-helper) + MusicBridge (/private/var/ngpu/lib kCompatRules fix)
+#   - SM8850P 6-PA TFA9865MN1 Closed-Loop ADSP SpeakerBoost 7.0 live-proven on w731j (57/57 PASS, 74/74 ACDB, AU_SG+AU_SG_VI);
+#     kept opt-in (iceamp_sboost=0 default -> Wave 7.29 ear-verified 6-amp bias + icesnd_tone=2; pass iceamp_sboost=2 to test)
+#   - All verified Wave 7.30/7.29 gains: NT36536 D2W, BT LE flush, per-queue GPU hang isolation, DP EDID/USB3, AVE RTVC, 5 GHz Wi-Fi
+[payload]
+size_mib = 240
+kernel_args = ["native-source-storage=1", "gpu-addon=1", "exec-log=0", "stderr-log=0", "iceusb=1", "icegpu=6", "icegpu_persist=1", "icegpu_metal=1", "iceagx_client=1", "gpu-addon-daemons=1", "agx-mac-profile=1", "ci-mps=0", "offline-legacy-gop=1", "iceset=10", "rtc-wait=1", "icehid=1", "icetouch=3", "icewl_root=8", "icessh=1", "iceautofix=1", "metal-flow=2", "ca-triple-buffer=1", "iceufs=4", "native-ufs-root=1", "iceufs_write=1", "data-persist=2", "iceufs_part=userdata", "iceos_slot=2", "agx-set=1", "iceeld=511", "icewi_ops=1", "icesnd_clkfirst=1", "icewdt_apple=1", "-wdt-no-iokit", "icedsp_stopfirst=1", "icedsp_fwatch=3", "icepanic_owner=1", "icesysctl_eagain=2", "iceufs_ah8=2", "iceufs_trimskip=30", "icedp=191", "icedp_s3=1", "icedp_out=3", "agx-xpevent=1", "agx-failsignal=1", "icekit3=59", "icedpa=79", "icegpu_uifloor=900", "winid=2", "agx-nmone=1", "icevideo=1", "icecsr_fs=1", "icewifi_dhcpfix=0", "iceusbh_t8=1", "iceappleid=1", "ctxoff=0", "icewifi_awdl=1", "iceiris_enc=1", "icewifi_scanask=1", "icewifi_live=1", "icewifi_5g=1", "icecpu_boostend=1", "icesnd_tone=2", "icetouch_d2w=1"]
