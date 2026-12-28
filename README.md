@@ -20,10 +20,10 @@ SIMD8x8 + BinaryArchive + OpenCL/GL, `unixnu-corefp-helper` + `libunixnu_music_b
 `org.iceland.w729tweaks.plist`, `UniXNU/AppleAuthStore` PRs `#6`–`#10`, and `26C91`-targeted `bluetoothd` +
 `QcaBTType0.dylib`), ADT variant `configs/install-7.27-sipoff-adt-variant.toml` (`26C91` OS volume UUID
 `F0E48403-5DA1-4FCB-9A47-9ECA8B7D9D5A`), and boot line `configs/install-7.33r2-sipoff-kernel-args.toml` (`934 B`,
-67 words — `iceappleid=1`, `platform-sleep=1`, `pogo-kbd=4`, `pogo-w=1`). RAM-boot verified in `w733b` (`0` panics,
+67 words — `iceappleid=1`, `platform-sleep=1`, `pogo-kbd=4`, `pogo-w=1`). RAM-boot tested in `w733b` (`72 ok / 4 FAIL` first pass — the 4 FAILs were `IOPMPowerSource` probe grep mismatches, fixed in `s1bench.sh`; `0` panics,
 `0` SMMU/PAC faults, 100% DPU zero-copy `690/690` + `986/986` relbuf dispatches, live DFPS `120→144→90→120 Hz`,
-**11.03 GiB** usable RAM on 12 GB OPD2513, `107` Prime `4.608 GHz` turbo ticks, 5-pipe 4-layer HW overlays, SuperVOOC
-2.0 `master=0x49(1) slave=0x49(1)`, `ADID`/`AMSACCOUNTSD` enabled, `DPU_PCC en=0`, SpeakerBoost 7.0 `mode=2 active=1`)
+**11.03 GiB** usable RAM on 12 GB OPD2513, `107` Prime `4.608 GHz` turbo ticks, 5-pipe 4-layer HW overlay engine ready (`act=0` — not yet dispatching active layers), SuperVOOC
+2.0 charge pumps probed `master=0x49(1) slave=0x49(1)` (**untested at 67 W**; Stage 3.1 gates OFF by default via `icesvooc=0`), `ADID`/`AMSACCOUNTSD` enabled, `DPU_PCC en=0`, SpeakerBoost 7.0 `mode=2 active=1`)
 with the maker's **3.3 A (`3300 mA`) PD battery FCC safety cap** restored in `b5bba991` (removing the 5 A `OPLUS_SET_FCC` raise from `7.29`/`7.32`), and flashed to `macos-boot` on 27 Dec 2026 (`s4-slot-i807`, `47f25471…`, `outside v2 = 68fa088a`, `ro-baseline` PASS,
 keeping `install-7.33-sipoff` in `i806`, `install-7.32-sipoff` in `i805`, `install-7.31-sipoff` in `i804`, `install-7.30-sipoff` in `i803`, and
 `install-7.29r2-sipoff` in `i802` intact for instant rollback). Earlier `install-7.29r2-sipoff` remains in git history at
@@ -42,7 +42,7 @@ Highlights since `install-7.29r2-sipoff` (`ad964258`..`b5bba991`, Waves 7.30–7
 - **DPU 13.0 Live `60 / 90 / 120 / 144 Hz` DFPS + 4-Layer HW Overlays (`hakios_iceland_dpu.c`, `NativeLegacyDisplay.cpp`, `HakiosIcelandBacklightUI.cpp`)**:
   factory `XN251_P_D_A0024` DSC timings for `60 / 90 / 120 / 144 Hz` exposed in macOS Displays modes, RW sysctl
   `hw.iceland.dpu_dfps_hz`, and IOKit `dpu-dfps-set`; heap-allocated 4-layer hardware overlay engine (`DMA1..DMA5`,
-  `LM0..LM3` Stages 6..8, `9×32 MiB @ 0xA0000000`, `hw.iceland.dpu_ov_enable` / `hw.iceland.dpu_ov_stat`); DSPP PCC
+  `LM0..LM3` Stages 6..8, `9×32 MiB @ 0xA0000000`, `hw.iceland.dpu_ov_enable` / `hw.iceland.dpu_ov_stat`; currently `rdy=1 en=1 act=0`, awaiting compositor activation); DSPP PCC
   color matrix (`icedpu_pcc=0` default, live `kern.icedpu_pcc`) and cursor latch hardening.
 - **12 GB OPD2513 High-RAM Maximization (+401.1 MiB) + `ICELAND_VM16K` Foundation (`arm_vm_init.c`, `machine_routines.c`, `pmap_data.h`, `pmap.c`, `vm_shared_region*.c`)**:
   raises outside RAM range capacity `16 → 24` and adds 3 verified 12 GB high-RAM banks (`0xae6c00000..0xaeec00000`,
@@ -51,8 +51,8 @@ Highlights since `install-7.29r2-sipoff` (`ad964258`..`b5bba991`, Waves 7.30–7
 - **Prime-Core `4.608 GHz` Turbo, 4-Tier `perf-mode` (0..3) & P-Cluster Scheduler (`hakios_iceland_cpu.c`, `sched_clutch.c`)**:
   perf-mode-gated `4.608 GHz` Prime boost (`hw.iceland.cpu_turbo_hits`), `hw.iceland.perf_mode` /
   `hw.iceland.thermal_unlock`, P-cluster `avoid_processor` migration, 5 s shutdown swapfile cap, and WDT beat.
-- **Full 67W Dual-SC8547D SuperVOOC 2.0, Pogo Wake + `MTCompactV7` Gestures + Hall Lid Clamshell (`IcelandSuperVooc.cpp`, `GeniI2c.c`, `IcelandPogoKeyboard.cpp`, `IcelandHidProbe.cpp`, `IcelandSleep.cpp`)**:
-  dual SC8547D charge pumps (`master=0x49`, `slave=0x49`), WCD939x USBSS mux, live `kern.icesvooc`, dark-charge standby,
+- **Dual-SC8547D SuperVOOC 2.0 (Staged / Untested at 67 W), Pogo Wake + `MTCompactV7` Gestures + Hall Lid Clamshell (`IcelandSuperVooc.cpp`, `GeniI2c.c`, `IcelandPogoKeyboard.cpp`, `IcelandHidProbe.cpp`, `IcelandSleep.cpp`)**:
+  dual SC8547D charge pumps (`master=0x49`, `slave=0x49`) probed at USB SDP (`0 W`, **untested on 67 W adapter**; Stage 3.1 gates OFF by default behind `svooc=1` / `icesvooc>=2`), WCD939x USBSS mux, live `kern.icesvooc`, dark-charge standby,
   Pogo cover keyboard/trackpad wake + native `MTCompactV7` Apple Trackpad gestures, Hall lid `GPIO98` clamshell
   sleep/wake, and `NT36536` Double-Tap to Wake (`icetouch_d2w=1`).
 - **SpeakerBoost 7.0 Closed-Loop ADSP, `NMAdrenoMetal` + `CoreFP`/`MusicBridge` & Companion Telemetry (`hakios_iceland_adsp.c`, `RedwoodBattery.cpp`, `tools/padctl`)**:

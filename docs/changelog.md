@@ -28,9 +28,9 @@
   perf-mode-gated `4.608 GHz` Prime boost (`hw.iceland.cpu_turbo_hits`), wired `iceland_mtp_active/feed` to `gMtp`
   `MTCompactV7` for Pogo Cover trackpad gestures, exported 25 CPU/GPU/SuperVOOC/PerfMode telemetry keys on
   `IOPMPowerSource` (`RedwoodBattery`), and added `tools/padctl`.
-- **Verification & Storage Flash**: RAM-boot `w733b` verified 100% DPU zero-copy (`690/690` frames, `986/986` relbuf
+- **Verification & Storage Flash**: RAM-boot `w733b` (`72 ok / 4 FAIL` first pass — 4 `IOPMPowerSource` probe format mismatches) verified 100% DPU zero-copy (`690/690` frames, `986/986` relbuf
   dispatches), live DFPS `120→144→90→120 Hz`, `hw.memsize=11,846,156,288` (`11.03 GiB`), `107` Prime turbo hits, 5-pipe
-  4-layer overlays, `0` panics/SMMU/PAC faults; flashed to `macos-boot` (`s4-slot-i806`, `0e5aaa69…`,
+  4-layer overlay engine ready (`rdy=1 en=1 act=0`), `0` panics/SMMU/PAC faults; flashed to `macos-boot` (`s4-slot-i806`, `0e5aaa69…`,
   `outside v2 = 68fa088a`, `ro-baseline` PASS; exact kernel source reconstruction verified across 6346 files).
 
 ## install-7.32-sipoff (27 December 2026) — commit `f1178d94`

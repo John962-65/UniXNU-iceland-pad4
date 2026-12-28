@@ -31,7 +31,8 @@ The storage drivers (`drivers/storage/`) are linked through the source storage a
 
 The native drivers that replace or extend classes of Apple's kernel collection (`iokit/Native/GopFramebuffer`,
 `IcelandHid`, `IcelandUsbHost`, `IcelandWatchdog`, `NullEthernet`, `SoftwareAES`) need two generated assembly files each,
-`native_*_addresses_26C5035r.s` and `native_*_stubs_26C5035r.s`. They hold symbol addresses of Apple's macOS 27.3
+`native_*_addresses_26C5035r.s` and `native_*_stubs_26C5035r.s`. *(Note: active installed release is macOS 27.3.1 / `26C91`;
+binding filenames and examples below still reference the original `26C5035r` (27.3) baseline.)* They hold symbol addresses of Apple's macOS 27.3
 (26C5035r) kernel collection and are therefore not published. Make them with the driver's own generator, from your
 own kernel collection and the UniXNU ABI fixture it names (each generator checks the kernel collection's SHA-256
 first):
@@ -43,7 +44,7 @@ python3 drivers/xnu/iokit/Native/GopFramebuffer/gen_abi.py bindings FIXTURE.json
 
 ## 4. Kernel collection, loader and images
 
-- XnuPrelink places the built kernel into Apple's 26C5035r kernel collection (`board.toml` `[prelink]`;
+- XnuPrelink places the built kernel into Apple's 26C91 (27.3.1) kernel collection (originally `26C5035r`; see `board.toml` `[prelink]`;
   `tools/host/prelink-promote.sh`).
 - The EFI loader is HakiOS's `xnuloader` with `patches/hakios/0001-xnuloader-iceland-macos.patch`: it builds the
   device tree (ADT) for the Mac identity and the board (`configs/install-7.16r5e-adt-variant.toml`).
@@ -55,7 +56,7 @@ python3 drivers/xnu/iokit/Native/GopFramebuffer/gen_abi.py bindings FIXTURE.json
 
 ## 5. Inputs from your own device and IPSW
 
-`proprietary-files.txt` lists them: the macOS 27.3 (26C5035r) IPSW (kernel collection, OS volumes, trust caches),
+`proprietary-files.txt` lists them: the macOS 27.3.1 (`26C91`, originally 27.3 / `26C5035r`) IPSW (kernel collection, OS volumes, trust caches),
 the identity header made from it, and the tablet's firmware (GPU, audio DSP, Wi-Fi / Bluetooth, touch, camera) read
 from the device. None of them goes into a repository.
 
